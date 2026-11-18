@@ -50,16 +50,19 @@ text-embedding-3-small:
   api_key: your_embedding_api_key
   base_url: https://your-provider.example.com
   style: embdding
+  concurrency: 8
 
 qwen3.5-plus:
   api_key: your_qwen_api_key
   base_url: https://your-provider.example.com
   style: openai
+  concurrency: 4
 
 gpt-4o:
   api_key: your_gpt_api_key
   base_url: https://your-provider.example.com
   style: openai
+  concurrency: 16
 ```
 
 字段说明：
@@ -71,6 +74,9 @@ gpt-4o:
 - `openai`：可用于 `POST /v1/chat/completions`
 - `embedding` / `embeddings` / `embdding`：可用于 `POST /v1/embeddings`
 - `mineru`：可用于 `POST /file_parse`，不需要 `model` 或 `api_key`
+- `concurrency`：该上游模型允许同时执行的最大请求数，必须是正整数
+
+并发池通过 Redis 在所有 Gunicorn worker 之间共享。指向相同 `base_url + upstream_model` 的配置共用同一个池；超出运行槽位的请求会进入内部有界队列，队列已满或等待超时返回 `429`，Redis 不可用时返回 `503`。
 
 如果你希望“请求 model 名”和“实际转发给上游的 model 名”不一样，可以额外配置 `upstream_model`：
 

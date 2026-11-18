@@ -4,6 +4,7 @@ import re
 import time
 import json
 import logging
+from hashlib import sha256
 from http import HTTPStatus
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +45,39 @@ CONFIG_PATH = Path(__file__).resolve().parent.parent / "model.yaml"
 DEFAULT_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 MAX_UPLOAD_SIZE = int(os.environ.get("MAX_UPLOAD_SIZE", str(1024 * 1024 * 1024)))
 DEFAULT_MINERU_BACKEND = "vlm-engine"
+MODEL_POOL_KEY_PREFIX = "model:proxy:pool"
+MODEL_POOL_LEASE_MS = 330_000
+MODEL_POOL_WAIT_SECONDS = 15
+MODEL_POOL_POLL_SECONDS = 0.1
+
+MODEL_POOL_ACQUIRE_SCRIPT = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[7])
+if not redis.call('ZSCORE', KEYS[2], ARGV[4]) then
+    redis.call('ZADD', KEYS[2], ARGV[1], ARGV[4])
+end
+local rank = redis.call('ZRANK', KEYS[2], ARGV[4])
+if not rank then return -1 end
+if rank >= tonumber(ARGV[3]) then
+    redis.call('ZREM', KEYS[2], ARGV[4])
+    return -1
+end
+if rank == 0 and redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[2]) then
+    redis.call('ZREM', KEYS[2], ARGV[4])
+    redis.call('ZADD', KEYS[1], ARGV[5], ARGV[4])
+    redis.call('PEXPIRE', KEYS[1], ARGV[6])
+    redis.call('PEXPIRE', KEYS[2], ARGV[6])
+    return 1
+end
+redis.call('PEXPIRE', KEYS[2], ARGV[6])
+return 0
+"""
+
+MODEL_POOL_RELEASE_SCRIPT = """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+return 1
+"""
 
 
 def normalize_model_style(style: str | None) -> str | None:
@@ -90,6 +124,7 @@ def load_model_config() -> dict:
         upstream_model = model_config.get("upstream_model") or request_model
         extra_params = model_config.get("extra_params") or {}
         stream_include_usage = model_config.get("stream_include_usage", True)
+        concurrency = model_config.get("concurrency")
 
         if not base_url:
             raise RuntimeError(f"Model '{request_model}' missing base_url")
@@ -103,16 +138,32 @@ def load_model_config() -> dict:
             raise RuntimeError(f"Model '{request_model}' extra_params must be a mapping")
         if not isinstance(stream_include_usage, bool):
             raise RuntimeError(f"Model '{request_model}' stream_include_usage must be a boolean")
+        if not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency < 1:
+            raise RuntimeError(f"Model '{request_model}' concurrency must be a positive integer")
+
+        base_url = str(base_url).rstrip("/")
+        pool_identity = f"{base_url}|{upstream_model}"
 
         models[request_model] = {
+            "name": request_model,
             "api_key": api_key,
-            "base_url": str(base_url).rstrip("/"),
+            "base_url": base_url,
             "style": style,
             "upstream_model": upstream_model,
             "extra_params": dict(extra_params),
             "stream_include_usage": stream_include_usage,
+            "concurrency": concurrency,
+            "pool_id": sha256(pool_identity.encode("utf-8")).hexdigest(),
             "backend": str(model_config.get("backend") or DEFAULT_MINERU_BACKEND),
         }
+
+    pool_limits = {}
+    for route in models.values():
+        existing_limit = pool_limits.setdefault(route["pool_id"], route["concurrency"])
+        if existing_limit != route["concurrency"]:
+            raise RuntimeError(
+                "Models sharing the same base_url and upstream_model must use the same concurrency"
+            )
 
     return {
         "redis_url": redis_url,
@@ -341,6 +392,87 @@ async def conn_broadcast_middleware(request, handler):
             "cost_ms": int((time.monotonic() - request["stats_start_ts"]) * 1000),
             "upstream_ms": request.get("upstream_ms"), "ts": int(time.time() * 1000),
         })
+
+
+def model_pool_keys(route):
+    prefix = f"{MODEL_POOL_KEY_PREFIX}:{route['pool_id']}"
+    return f"{prefix}:active", f"{prefix}:waiting"
+
+
+@web.middleware
+async def model_concurrency_pool_middleware(request, handler):
+    if request.path not in PROXY_REQUEST_PATHS or request.method != "POST":
+        return await handler(request)
+
+    if request.path == "/file_parse":
+        route = MINERU_ROUTE
+    else:
+        proxy_req = request.get("proxy_req")
+        route = MODEL_ROUTES.get(proxy_req.get("model")) if isinstance(proxy_req, dict) else None
+    if route is None:
+        return await handler(request)
+
+    model_name = route["name"]
+    request["stats_model"] = model_name
+    active_key, waiting_key = model_pool_keys(route)
+    token = uuid4().hex
+    queue_limit = max(4, route["concurrency"] * 4)
+    deadline = time.monotonic() + MODEL_POOL_WAIT_SECONDS
+    acquired = False
+
+    try:
+        while True:
+            now_ms = int(time.time() * 1000)
+            try:
+                result = int(await request.app["redis"].eval(
+                    MODEL_POOL_ACQUIRE_SCRIPT,
+                    2,
+                    active_key,
+                    waiting_key,
+                    now_ms,
+                    route["concurrency"],
+                    queue_limit,
+                    token,
+                    now_ms + MODEL_POOL_LEASE_MS,
+                    MODEL_POOL_LEASE_MS,
+                    now_ms - (MODEL_POOL_WAIT_SECONDS + 5) * 1000,
+                ))
+            except Exception as exc:
+                logging.exception("Model concurrency pool unavailable")
+                error_message = f"Model '{model_name}' concurrency pool is unavailable"
+                attach_proxy_error(
+                    request, request.path, error_message, stage="model_pool", status=503
+                )
+                return web.json_response({"error": error_message}, status=503)
+
+            if result == 1:
+                acquired = True
+                return await handler(request)
+            if result == -1:
+                error_message = f"Model '{model_name}' waiting queue is full"
+                attach_proxy_error(
+                    request, request.path, error_message, stage="model_queue", status=429
+                )
+                return web.json_response(
+                    {"error": error_message}, status=429, headers={"Retry-After": "1"}
+                )
+            if time.monotonic() >= deadline:
+                error_message = f"Model '{model_name}' waiting timeout"
+                attach_proxy_error(
+                    request, request.path, error_message, stage="model_queue", status=429
+                )
+                return web.json_response(
+                    {"error": error_message}, status=429, headers={"Retry-After": "1"}
+                )
+            await asyncio.sleep(MODEL_POOL_POLL_SECONDS)
+    finally:
+        try:
+            await request.app["redis"].eval(
+                MODEL_POOL_RELEASE_SCRIPT, 2, active_key, waiting_key, token
+            )
+        except Exception:
+            if acquired:
+                logging.exception("Model concurrency slot release failed")
 
 
 async def proxy_json_request(request, upstream_path: str):
@@ -740,7 +872,7 @@ async def cleanup(app):
 
 
 app = web.Application(
-    middlewares=[request_log_middleware, conn_broadcast_middleware],
+    middlewares=[request_log_middleware, conn_broadcast_middleware, model_concurrency_pool_middleware],
     client_max_size=MAX_UPLOAD_SIZE,
 )
 app.router.add_post("/v1/chat/completions", chat)
@@ -762,4 +894,4 @@ app.on_startup.append(startup)
 app.on_cleanup.append(cleanup)
 
 if __name__ == "__main__":
-    web.run_app(app, port=8080, access_log=logging.getLogger("aiohttp.access"))
+    web.run_app(app, port=8082, access_log=logging.getLogger("aiohttp.access"))
