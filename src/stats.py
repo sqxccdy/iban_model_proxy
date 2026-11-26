@@ -10,12 +10,17 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from src.daily_token_stats import DAILY_TOKEN_STATS_PREFIX
+
 
 STAT_TIMEZONE = ZoneInfo("Asia/Shanghai")
 METRICS = ("success", "fail", "tokens", "input_tokens", "output_tokens", "duration_ms")
 DAILY_RETENTION_DAYS = 3
 DAILY_RETENTION_SECONDS = DAILY_RETENTION_DAYS * 86400
 BATCH_RETENTION_SECONDS = DAILY_RETENTION_SECONDS
+PENDING_MODEL_STATS_DELETIONS = "model-config:stats-deletions:pending"
+DELETED_MODEL_IDS = "model-config:stats-deletions:excluded-ids"
+MODEL_STAT_SCOPES = ("environment_model", "project_model")
 
 
 def current_stats_day():
@@ -48,6 +53,23 @@ async def prune_daily_stats(redis):
     for key in retained:
         await redis.expire(key, DAILY_RETENTION_SECONDS, nx=True)
         await redis.expire(key, DAILY_RETENTION_SECONDS, lt=True)
+
+
+async def delete_scoped_model_fields(redis, key, model, *, daily=False):
+    fields = []
+    async for field, _ in redis.hscan_iter(key, count=100):
+        scope, _, suffix = field.partition(":")
+        if daily:
+            if scope not in MODEL_STAT_SCOPES:
+                continue
+            _, _, suffix = suffix.partition(":")
+        if suffix == model:
+            fields.append(field)
+            if len(fields) == 100:
+                await redis.hdel(key, *fields)
+                fields.clear()
+    if fields:
+        await redis.hdel(key, *fields)
 
 
 def extract_usage(payload):
@@ -103,6 +125,10 @@ local success = 0
 local fail = 0
 local tokens = 0
 for _, item in ipairs(batch) do
+    -- A deleted model's late requests still contribute to model-independent counters.
+    if item.model_id and redis.call('SISMEMBER', KEYS[8], item.model_id) == 1 then
+        item.dimensions.model = nil
+    end
     local in_month = string.sub(item.day, 1, 7) == month
     if in_month then
         success = success + item.success
@@ -372,7 +398,7 @@ class StatsRecorder:
         self.worker = asyncio.create_task(self._run())
 
     def record(self, success: bool, tokens=0, dimensions=None, *, input_tokens=0,
-               output_tokens=0, duration_ms=0, day=None):
+               output_tokens=0, duration_ms=0, day=None, model_id=None):
         dimensions = dimensions or {}
         # Dimension names form Redis keys; values remain hash fields.
         if any(not re.fullmatch(r"[a-z][a-z0-9_]*", name) for name in dimensions):
@@ -382,7 +408,7 @@ class StatsRecorder:
         day = day or current_stats_day()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             raise ValueError("Invalid statistics day")
-        key = (day, tuple(sorted(dimensions.items())))
+        key = (day, tuple(sorted(dimensions.items())), model_id)
         counts = self.pending[key]
         counts[0 if success else 1] += 1
         if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
@@ -394,6 +420,35 @@ class StatsRecorder:
         if isinstance(duration_ms, int) and not isinstance(duration_ms, bool) and duration_ms > 0:
             counts[5] += duration_ms
         self.wakeup.set()
+
+    async def queue_model_deletion(self, model_id, stats_name):
+        await self.redis.hset(PENDING_MODEL_STATS_DELETIONS, model_id, stats_name)
+
+    async def pending_model_deletions(self):
+        return await self.redis.hgetall(PENDING_MODEL_STATS_DELETIONS)
+
+    async def delete_model_stats(self, model_id, stats_name):
+        redis = self.redis
+        # Fence batch writers on every worker before deleting any fields.
+        await redis.sadd(DELETED_MODEL_IDS, model_id)
+        async with redis.pipeline() as pipe:
+            for metric in METRICS:
+                pipe.hdel(f"llm:stats:dimension:model:{metric}", stats_name)
+            await pipe.execute()
+        for scope in MODEL_STAT_SCOPES:
+            for metric in METRICS:
+                await delete_scoped_model_fields(redis, f"llm:stats:dimension:{scope}:{metric}", stats_name)
+        async for key in redis.scan_iter(match="llm:stats:daily:*", count=100):
+            await redis.hdel(key, f"model:{stats_name}")
+            await delete_scoped_model_fields(redis, key, stats_name, daily=True)
+        async for key in redis.scan_iter(match=f"{DAILY_TOKEN_STATS_PREFIX}*", count=100):
+            await delete_scoped_model_fields(redis, key, stats_name)
+        async with redis.pipeline() as pipe:
+            pipe.hdel(PENDING_MODEL_STATS_DELETIONS, model_id)
+            pipe.publish(self.channel, json.dumps({
+                "type": "model_stats_deleted", "ts": int(time.time() * 1000),
+            }))
+            await pipe.execute()
 
     async def _run(self):
         while True:
@@ -417,13 +472,13 @@ class StatsRecorder:
             payload = [
                 {"day": day, "dimensions": dict(dimensions), "success": counts[0],
                  "fail": counts[1], "tokens": counts[2], "input_tokens": counts[3],
-                 "output_tokens": counts[4], "duration_ms": counts[5]}
-                for (day, dimensions), counts in batch.items()
+                 "output_tokens": counts[4], "duration_ms": counts[5], "model_id": model_id or False}
+                for (day, dimensions, model_id), counts in batch.items()
             ]
             while True:
                 try:
                     await self.redis.eval(
-                        STATS_SCRIPT, len(self.keys) + 1, *self.keys, self.channel,
+                        STATS_SCRIPT, len(self.keys) + 2, *self.keys, self.channel, DELETED_MODEL_IDS,
                         current_stats_day()[:7],
                         json.dumps(payload, ensure_ascii=False), int(time.time() * 1000), batch_id, ledger_day,
                         DAILY_RETENTION_SECONDS, BATCH_RETENTION_SECONDS,

@@ -15,16 +15,19 @@ services:
       retries: 5
 
   model_proxy:
-    image: origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/model_proxy:v1.1.2
+    image: ${MODEL_PROXY_IMAGE:-origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/model_proxy:v1.1.2}
     ports:
       - 8000:8000
     container_name: model_proxy
     hostname: model_proxy
     environment:
-        REDIS_URL: redis://model-redis:6379
+      REDIS_URL: redis://model-redis:6379
+      MODEL_CONFIG_PATH: ${MODEL_CONFIG_PATH:-/app/model.yaml}
+      MODEL_CONFIG_ENCRYPTION_KEY: ${MODEL_CONFIG_ENCRYPTION_KEY:-}
+      MODEL_CONFIG_ALLOWED_ORIGINS: ${MODEL_CONFIG_ALLOWED_ORIGINS:-}
     volumes:
       - ./volumes:/data
-      - ./model.yaml:/app/model.yaml:ro
+      - "${MODEL_CONFIG_MOUNT:-./model.yaml:/app/model.yaml:ro}"
     depends_on:
       model-redis:
         condition: service_healthy

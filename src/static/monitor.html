@@ -774,6 +774,7 @@
       projectMappings: [],
       authorizationLabels: {},
       projectLabels: {},
+      modelLabels: {},
       daily: null,
       dailyError: null,
       dailyRefreshTimer: null,
@@ -1028,11 +1029,11 @@
         : kind === "project" ? state.daily.project_models?.[id] || {}
         : state.daily.models || {};
       const total = {success: 0, fail: 0, tokens: 0, input_tokens: 0, output_tokens: 0, duration_ms: 0};
-      const rows = Object.keys(models).sort().map((name) => {
-        const counts = models[name];
+      const rows = Object.entries(models).map(([name, counts]) => {
         for (const metric of Object.keys(total)) total[metric] += Number(counts[metric] || 0);
-        return {label: name, counts};
-      });
+        const label = Object.hasOwn(state.modelLabels, name) ? state.modelLabels[name] : name;
+        return {label, counts};
+      }).sort((left, right) => left.label.localeCompare(right.label));
       renderMetricCards(nodes.modelDailyMetrics, total);
       renderUsageTable(nodes.modelDailyStats, "模型", rows, "暂无模型统计");
     }
@@ -1281,6 +1282,7 @@
         if (requestId !== state.snapshotRequestId || (nodes.dailyDate.value || "") !== selectedDate) return;
         state.authorizationLabels = payload.authorizations || {};
         state.projectLabels = payload.projects || {};
+        state.modelLabels = payload.model_labels || {};
         state.daily = payload.daily || null;
         state.dailyError = null;
         if (!selectedDate && payload.daily?.date) nodes.dailyDate.value = payload.daily.date;
@@ -1345,6 +1347,10 @@
             { label: "Tokens", value: state.stats.totalTokens }
           ]
         });
+      }
+
+      if (payload.type === "model_stats_deleted") {
+        scheduleDailyRefresh();
       }
 
       if (payload.type === "request_log") {

@@ -4,10 +4,12 @@ import re
 import time
 import json
 import logging
+import traceback
 from hashlib import sha256
 from http import HTTPStatus
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -28,6 +30,9 @@ from src.key_registry import (
     authorization_stats_id, get_authorization_mappings, get_project_mappings,
     get_authorization_context, mutate_registry,
 )
+from src.model_config_api import MODEL_CONFIG_KEY, install_model_config
+from src.model_config_store import legacy_model_entries, managed_schema_version
+from src.model_config_upstream import apply_thinking_params, auth_headers, managed_endpoint
 
 logging.basicConfig(level=logging.INFO)
 
@@ -41,7 +46,7 @@ STATS_BATCH_IDS = "llm:stats:batch_ids"
 REALTIME_STATS_CHANNEL = "llm:stats:realtime"
 PROXY_REQUEST_PATHS = {"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/file_parse"}
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "model.yaml"
+CONFIG_PATH = Path(os.environ.get("MODEL_CONFIG_PATH") or Path(__file__).resolve().parent.parent / "model.yaml")
 DEFAULT_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 MAX_UPLOAD_SIZE = int(os.environ.get("MAX_UPLOAD_SIZE", str(1024 * 1024 * 1024)))
 DEFAULT_MINERU_BACKEND = "vlm-engine"
@@ -51,6 +56,18 @@ MODEL_POOL_WAIT_SECONDS = 15
 MODEL_POOL_POLL_SECONDS = 0.1
 
 MODEL_POOL_ACQUIRE_SCRIPT = """
+local limit = tonumber(ARGV[2])
+local queue_limit = tonumber(ARGV[3])
+if KEYS[3] then
+    local pool = redis.call('HMGET', KEYS[3], 'generation', 'limit')
+    if not pool[1] or pool[1] < ARGV[8] then
+        redis.call('HSET', KEYS[3], 'generation', ARGV[8], 'limit', limit)
+        redis.call('EXPIRE', KEYS[3], 86400)
+    else
+        limit = tonumber(pool[2])
+        queue_limit = limit * 4
+    end
+end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[7])
 if not redis.call('ZSCORE', KEYS[2], ARGV[4]) then
@@ -58,11 +75,11 @@ if not redis.call('ZSCORE', KEYS[2], ARGV[4]) then
 end
 local rank = redis.call('ZRANK', KEYS[2], ARGV[4])
 if not rank then return -1 end
-if rank >= tonumber(ARGV[3]) then
+if rank >= queue_limit then
     redis.call('ZREM', KEYS[2], ARGV[4])
     return -1
 end
-if rank == 0 and redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[2]) then
+if rank == 0 and redis.call('ZCARD', KEYS[1]) < limit then
     redis.call('ZREM', KEYS[2], ARGV[4])
     redis.call('ZADD', KEYS[1], ARGV[5], ARGV[4])
     redis.call('PEXPIRE', KEYS[1], ARGV[6])
@@ -101,20 +118,20 @@ def load_model_config() -> dict:
     with CONFIG_PATH.open("r", encoding="utf-8") as file:
         raw_config = yaml.safe_load(file) or {}
 
+    return parse_model_config(raw_config, allow_empty=bool(os.environ.get("MODEL_CONFIG_ENCRYPTION_KEY")))
+
+
+def parse_model_config(raw_config, *, allow_empty=False) -> dict:
     if not isinstance(raw_config, dict):
         raise RuntimeError("model.yaml must be a mapping")
 
     redis_url = raw_config.get("redis_url", DEFAULT_REDIS_URL)
-    raw_models = raw_config.get("models", raw_config)
-
-    if not isinstance(raw_models, dict) or not raw_models:
+    raw_models = legacy_model_entries(raw_config)
+    if not raw_models and not allow_empty and managed_schema_version(raw_config) is None:
         raise RuntimeError("model.yaml must define at least one model")
 
     models = {}
     for request_model, model_config in raw_models.items():
-        if request_model == "redis_url":
-            continue
-
         if not isinstance(model_config, dict):
             raise RuntimeError(f"Invalid config for model '{request_model}'")
 
@@ -190,11 +207,11 @@ def get_expected_route_style(request_path: str) -> str:
     raise ValueError(f"Unsupported request path: {request_path}")
 
 
-def resolve_model_route(request_path: str, request_model: str | None) -> tuple[dict | None, str | None, int | None]:
+def resolve_model_route(request_path: str, request_model: str | None, routes=None) -> tuple[dict | None, str | None, int | None]:
     if not request_model:
         return None, "Missing required field: model", 400
 
-    route = MODEL_ROUTES.get(request_model)
+    route = (MODEL_ROUTES if routes is None else routes).get(request_model)
     if not route:
         return None, f"Unknown model: {request_model}", 404
 
@@ -236,13 +253,15 @@ def record_stats(request, success: bool, usage=None):
         dimensions["authorization"] = authorization_id
     if project_id := request.get("stats_project_id"):
         dimensions["project"] = project_id
-    if model := request.get("stats_model"):
-        dimensions["model"] = model
+    stats_route = request.get("stats_route")
+    if stats_route:
+        dimensions["model"] = stats_route.get("stats_name", stats_route["name"])
     total, input_tokens, output_tokens = usage_counts(usage)
     duration_ms = max(0, int((time.monotonic() - request["stats_start_ts"]) * 1000))
     request.app["stats"].record(success, total, dimensions,
                                 input_tokens=input_tokens, output_tokens=output_tokens,
-                                duration_ms=duration_ms)
+                                duration_ms=duration_ms,
+                                model_id=stats_route.get("config_id") if stats_route else None)
     request["stats_recorded"] = True
 
 
@@ -346,10 +365,24 @@ async def conn_broadcast_middleware(request, handler):
             if context.get("project"):
                 request["stats_project_id"] = authorization_stats_id(context["authorization"])
 
+        model_config = request.app.get(MODEL_CONFIG_KEY)
+        if model_config:
+            snapshot = model_config.snapshot
+            request["model_routes"] = snapshot.routes
         if request.path == "/file_parse":
-            proxy_req = {"service": "mineru", "backend": MINERU_ROUTE["backend"] if MINERU_ROUTE else "-"}
-            if MINERU_ROUTE:
-                request["stats_model"] = next(name for name, route in MODEL_ROUTES.items() if route is MINERU_ROUTE)
+            mineru_route = snapshot.mineru if model_config else MINERU_ROUTE
+            if model_config and (selector := request.headers.get("X-Model-Route")) is not None:
+                try:
+                    mineru_route = snapshot.routes.get(unquote(selector, errors="strict"))
+                except UnicodeDecodeError:
+                    mineru_route = None
+                if not mineru_route or mineru_route["style"] != "mineru":
+                    request["mineru_selector_invalid"] = True
+                    mineru_route = None
+            request["mineru_route"] = mineru_route
+            proxy_req = {"service": "mineru", "backend": mineru_route["backend"] if mineru_route else "-"}
+            if mineru_route:
+                request["stats_route"] = mineru_route
         else:
             try:
                 proxy_req = await request.json()
@@ -405,16 +438,22 @@ async def model_concurrency_pool_middleware(request, handler):
         return await handler(request)
 
     if request.path == "/file_parse":
-        route = MINERU_ROUTE
+        route = request.get("mineru_route", MINERU_ROUTE)
     else:
         proxy_req = request.get("proxy_req")
-        route = MODEL_ROUTES.get(proxy_req.get("model")) if isinstance(proxy_req, dict) else None
+        routes = request.get("model_routes", MODEL_ROUTES)
+        route = routes.get(proxy_req.get("model")) if isinstance(proxy_req, dict) else None
     if route is None:
         return await handler(request)
 
     model_name = route["name"]
-    request["stats_model"] = model_name
+    request["stats_route"] = route
     active_key, waiting_key = model_pool_keys(route)
+    pool_keys = (active_key, waiting_key)
+    pool_options = ()
+    if generation := route.get("pool_generation"):
+        pool_keys += (f"{MODEL_POOL_KEY_PREFIX}:{route['pool_id']}:limit",)
+        pool_options = (generation,)
     token = uuid4().hex
     queue_limit = max(4, route["concurrency"] * 4)
     deadline = time.monotonic() + MODEL_POOL_WAIT_SECONDS
@@ -426,9 +465,8 @@ async def model_concurrency_pool_middleware(request, handler):
             try:
                 result = int(await request.app["redis"].eval(
                     MODEL_POOL_ACQUIRE_SCRIPT,
-                    2,
-                    active_key,
-                    waiting_key,
+                    len(pool_keys),
+                    *pool_keys,
                     now_ms,
                     route["concurrency"],
                     queue_limit,
@@ -436,6 +474,7 @@ async def model_concurrency_pool_middleware(request, handler):
                     now_ms + MODEL_POOL_LEASE_MS,
                     MODEL_POOL_LEASE_MS,
                     now_ms - (MODEL_POOL_WAIT_SECONDS + 5) * 1000,
+                    *pool_options,
                 ))
             except Exception as exc:
                 logging.exception("Model concurrency pool unavailable")
@@ -483,6 +522,7 @@ async def proxy_json_request(request, upstream_path: str):
     route, route_error, route_status = resolve_model_route(
         request.path,
         proxy_req.get("model"),
+        request.get("model_routes"),
     )
     if route_error:
         attach_proxy_error(
@@ -495,7 +535,7 @@ async def proxy_json_request(request, upstream_path: str):
         record_stats(request, success=False)
         return web.json_response({"error": route_error}, status=route_status)
 
-    request["stats_model"] = proxy_req["model"]
+    request["stats_route"] = route
     upstream_req = dict(proxy_req)
     upstream_req["model"] = route["upstream_model"]
     if upstream_req.get("stream") and request.path == "/v1/chat/completions" and route["stream_include_usage"]:
@@ -509,20 +549,34 @@ async def proxy_json_request(request, upstream_path: str):
             stream_options.setdefault("include_usage", True)
     if route["extra_params"]:
         upstream_req.update(route["extra_params"])
+    if (thinking_by_path := route.get("thinking_params")) and (thinking := thinking_by_path.get(upstream_path)):
+        apply_thinking_params(upstream_req, thinking)
 
-    session = request.app["client_session"]
+    managed = route.get("managed", False)
+    legacy_transport = route.get("legacy_transport", not managed)
+    session = (
+        request.app[MODEL_CONFIG_KEY].session_for(route["public_upstream"]) if managed
+        else request.app["client_session"]
+    )
+    url = managed_endpoint(route["base_url"], upstream_path) if managed else f"{route['base_url']}{upstream_path}"
+    headers = auth_headers(route["api_key"]) if managed else {"Authorization": f"Bearer {route['api_key']}"}
+    headers["Content-Type"] = "application/json"
     upstream_start_ts = time.monotonic()
-    print(upstream_req)
+    if not managed:
+        print(upstream_req)
     try:
         async with session.post(
-                f"{route['base_url']}{upstream_path}",
-                headers={"Authorization": f"Bearer {route['api_key']}", "Content-Type": "application/json"},
+                url,
+                headers=headers,
                 json=upstream_req,
-                ssl=False,
+                ssl=not legacy_transport,
+                allow_redirects=not managed,
                 timeout=ClientTimeout(total=300)
         ) as resp:
             if resp.status != 200:
-                error_message = f"LLM API Error: {await resp.text()}"
+                error_message = (
+                    f"LLM API Error: {await resp.text()}" if legacy_transport else f"Upstream returned HTTP {resp.status}"
+                )
                 attach_proxy_error(
                     request,
                     upstream_path,
@@ -540,8 +594,11 @@ async def proxy_json_request(request, upstream_path: str):
                 try:
                     result = await resp.json()
                 except (aiohttp.ContentTypeError, json.JSONDecodeError) as exc:
-                    response_text = await resp.text()
-                    error_message = f"Response parse error: {response_text or str(exc)}"
+                    if legacy_transport:
+                        response_text = await resp.text()
+                        error_message = f"Response parse error: {response_text or str(exc)}"
+                    else:
+                        error_message = "Upstream returned invalid JSON"
                     attach_proxy_error(
                         request,
                         upstream_path,
@@ -606,12 +663,12 @@ async def proxy_json_request(request, upstream_path: str):
         attach_proxy_error(
             request,
             upstream_path,
-            f"Internal error: {str(exc)}",
+            f"Internal error: {exc}" if legacy_transport else "Upstream request failed",
             stage="proxy_exception",
             status=500,
         )
-        import traceback
-        traceback.print_exc()
+        if not managed:
+            traceback.print_exc()
         record_stats(request, success=False)
         return web.json_response({"error": "Internal error"}, status=500)
     finally:
@@ -663,22 +720,32 @@ async def build_mineru_form_data(request, backend: str) -> aiohttp.FormData:
 
 
 async def mineru_file_parse(request):
-    if MINERU_ROUTE is None:
-        error_message = "MinerU is not configured"
-        attach_proxy_error(request, "/file_parse", error_message, stage="mineru_route", status=503)
+    route = request.get("mineru_route", MINERU_ROUTE)
+    if route is None:
+        invalid = request.get("mineru_selector_invalid")
+        error_message = "Unknown MinerU route" if invalid else "MinerU is not configured"
+        status = 404 if invalid else 503
+        attach_proxy_error(request, "/file_parse", error_message, stage="mineru_route", status=status)
         record_stats(request, success=False)
-        return web.json_response({"error": error_message}, status=503)
+        return web.json_response({"error": error_message}, status=status)
 
+    managed = route.get("managed", False)
+    legacy_transport = route.get("legacy_transport", not managed)
     try:
-        form_data = await build_mineru_form_data(request, MINERU_ROUTE["backend"])
-        headers = {}
+        form_data = await build_mineru_form_data(request, route["backend"])
+        headers = auth_headers(route["api_key"]) if managed else {}
         if accept := request.headers.get("Accept"):
             headers["Accept"] = accept
 
-        async with request.app["client_session"].post(
-            f"{MINERU_ROUTE['base_url']}/file_parse",
+        session = (
+            request.app[MODEL_CONFIG_KEY].session_for(route["public_upstream"]) if managed
+            else request.app["client_session"]
+        )
+        async with session.post(
+            f"{route['base_url']}/file_parse",
             headers=headers,
             data=form_data,
+            allow_redirects=not managed,
             timeout=ClientTimeout(total=300),
         ) as response:
             response_body = await response.read()
@@ -693,7 +760,8 @@ async def mineru_file_parse(request):
                 attach_proxy_error(
                     request,
                     "/file_parse",
-                    response_body.decode("utf-8", errors="replace")[:10_000],
+                    response_body.decode("utf-8", errors="replace")[:10_000] if legacy_transport
+                    else f"Upstream returned HTTP {response.status}",
                     stage="mineru_response",
                     status=response.status,
                 )
@@ -704,7 +772,7 @@ async def mineru_file_parse(request):
         record_stats(request, success=False)
         return web.json_response({"error": exc.text}, status=exc.status)
     except Exception as exc:
-        error_message = f"MinerU proxy error: {exc}"
+        error_message = f"MinerU proxy error: {exc}" if legacy_transport else "MinerU upstream request failed"
         attach_proxy_error(request, "/file_parse", error_message, stage="mineru_proxy", status=502)
         record_stats(request, success=False)
         return web.json_response({"error": error_message}, status=502)
@@ -830,14 +898,19 @@ async def stats(request):
                 },
                 status=410,
             )
+    model_config = request.app.get(MODEL_CONFIG_KEY)
+    route_snapshot = model_config.snapshot if model_config else None
+    routes = route_snapshot.routes if route_snapshot else MODEL_ROUTES
     snapshot = await get_stats_snapshot(
         request.app["redis"],
         [STATS_MONTH_KEY, SUCCESS_COUNT_KEY, FAIL_COUNT_KEY, TOTAL_TOKENS_KEY],
         labels,
         project_labels,
         day,
-        model_names=list(MODEL_ROUTES),
+        model_names=[route.get("stats_name", name) for name, route in routes.items()],
     )
+    if route_snapshot is not None:
+        snapshot["model_labels"] = route_snapshot.model_labels
     return web.json_response(snapshot, headers={"Cache-Control": "no-store"})
 
 
@@ -889,6 +962,7 @@ app.router.add_post("/project-mappings", project_mappings)
 app.router.add_delete("/project-mappings", project_mappings)
 app.router.add_get("/", monitor)
 app.router.add_get("/monitor", monitor)
+install_model_config(app, CONFIG_PATH, parse_model_config)
 
 app.on_startup.append(startup)
 app.on_cleanup.append(cleanup)

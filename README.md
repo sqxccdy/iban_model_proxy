@@ -100,15 +100,15 @@ qwen3-32b:
     enable_thinking: false
 ```
 
-可选高级格式：
+可在同一层指定 Redis 地址：
 
 ```yaml
 redis_url: redis://model-redis:6379
-models:
-  gpt-4o:
-    api_key: your_api_key
-    base_url: https://your-provider.example.com
-    style: openai
+gpt-4o:
+  api_key: your_api_key
+  base_url: https://your-provider.example.com
+  style: openai
+  concurrency: 16
 ```
 
 说明：
@@ -274,6 +274,71 @@ Content-Type: text/event-stream
 
 管理项目密钥。创建或更新时提交 JSON：`{"authorization":"项目密钥","name":"项目名称","environment_authorization":"环境密钥"}`；删除时只需提交 `authorization`。项目密钥与环境密钥都从请求的 `Authorization` 头识别，项目绑定的环境不能直接改为其他环境。
 
+## ModelConfig 模型配置接口
+
+完整请求与响应示例、前端版本处理及错误码见 [模型配置接口文档](./模型配置接口文档.md)。
+
+模型配置以调用名作为 `model.yaml` 的顶层键，例如 `qwen3.8`。托管条目用 `config_type: managed` 标识，保留稳定的 `id`。展示名与调用名不同时另存 `name`，例如跨业务同名时可以用 `agent/qwen3.8` 作为调用名。管理接口仍返回 `name` 和 `route_name`。旧格式的键仍可读取，写入时会迁移为调用名。
+
+顶层保留键 `_schema_version` 和 `_generation` 分别记录格式版本和更新顺序。`_credentials` 集中保存共享凭证，每条使用 `厂商名称--凭证ID` 作为键。模型和凭证的 ID 用于主备引用与 API 操作。模型改名时 YAML 键和调用名随之更新，配置 ID 保持稳定。旧版顶层和嵌套格式都可以读取，管理接口首次成功保存时会写成新格式。
+
+所有修改使用同目录的 `model.yaml.lock`，校验后原子提交。Gunicorn worker 约每秒检查一次文件变更，转发请求使用内存中的已校验路由。模型目录可能比正在转发的 worker 提前一个刷新周期看到更新。
+
+### 启用与本地测试
+
+- 安装 `requirements.txt`，准备 Redis 和一份有效的 YAML。仅测试动态配置时，可用内容为 `{}` 的独立文件。沿用旧模型时，请确认每条旧路由都已填写正整数 `concurrency`。
+- 设置 `MODEL_CONFIG_ENCRYPTION_KEY` 启用管理接口并加密平台凭证。可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 生成 Fernet 密钥。重启要使用同一把才能解密已有凭证。
+- 设置 `MODEL_CONFIG_PATH` 为可写的配置文件路径，并确保服务可以写入它的父目录。本地执行 `python -m src.main` 时，访问 `http://localhost:8082`。
+- 本地联调 ModelConfig 页面时，将 `MODEL_CONFIG_UI_DIR` 指向前端目录。打开代理的 `/model-config/`，页面会自动读取配置。管理接口当前供本地联调，可直接调用。
+- Docker Compose 下，把 YAML 放进专用目录，例如 `./model-config/model.yaml`。设置 `MODEL_CONFIG_MOUNT=./model-config:/app/config` 和 `MODEL_CONFIG_PATH=/app/config/model.yaml`。先用 `docker build -t iban-model-proxy:local .` 构建当前代码，再用 `MODEL_PROXY_IMAGE=iban-model-proxy:local docker compose up -d` 启动，在端口 `8000` 测试。默认挂载方式仍用于旧配置只读启动。
+- 公网 HTTP 和 HTTPS 上游可直接添加，包括自定义云平台。后端保存新增地址时检查 DNS，发现模型、测试和转发在建立连接时只使用经校验的公网 IP。本地、内网上游仍需通过 `MODEL_CONFIG_ALLOWED_ORIGINS` 放行，例如 `http://mineru:8000,https://gateway.internal`。白名单填写协议、主机和端口，`base_url` 保留 API 路径前缀，例如 `/compatible-mode/v1`。托管请求禁用自动重定向。HTTP 请求中的 API Key 和数据以明文传输。
+
+### 接口契约
+
+下表的管理路径统一以 `/admin/model-config` 开头。读模型或凭证接口返回 `ETag`。修改时原样发送该值作为 `If-Match`，包括双引号。缺少版本返回 `428`，过期版本返回 `412` 并需要重新读取。业务冲突返回 `409`。错误响应包含 `code`、`error`，适用时包含 `field` 或 `references`。保存请求使用 JSON。
+
+| 方法 | 路径 | 主要参数 |
+| --- | --- | --- |
+| GET | `/providers` | 场景、类别和提供商模板 |
+| GET / POST | `/credentials` | 创建时传 `provider_id`、`name`、`base_url`、`api_key` |
+| PATCH / DELETE | `/credentials/{id}` | PATCH 支持改名及轮换 `api_key`。省略或留空时保留旧 Key。删除有主备引用的凭证会返回引用列表 |
+| GET / POST | `/models` | 列表支持 `scene`、`kind`、`q`。同业务同类型的同名新增会使用提交的主来源填充现有模型的备用来源 |
+| GET | `/models/by-category` | 按业务和模型类别分组，支持 `scene`、`kind`、`q` |
+| GET / PATCH / DELETE | `/models/{id}` | PATCH 支持修改表单字段。停用或移动 DataFlow 默认项时传 `replacement_id`。删除默认项时用同名查询参数 |
+| PUT | `/models/{id}/default` | 按模型配置 ID 设置 DataFlow 类别默认项 |
+| POST | `/models/{id}/disable` | 停用 DataFlow 模型。停用当前默认项时传 `replacement_id` |
+| PUT | `/defaults/{scene}/{kind}` | 请求体为 `{"model_id":"配置记录 ID"}` |
+| POST | `/discover`、`/test` | 已保存模型可传 `id` 和 `side`。草稿传 `kind` 和 `source`，MinerU 测试另传 `backend`，LLM/VLM 可传 `thinking` |
+
+按业务和模型类别管理配置。DataAgent 和知识库的同类配置可直接编辑，新增或移动到已占用的类别会返回 `409 kind_occupied`。
+
+| 业务 | `scene` | 模型类别 | 每类配置数 |
+| --- | --- | --- | --- |
+| DataFlow | `pipeline` | LLM、VLM、Embedding、MinerU | 可配置多条，按类别设置默认项 |
+| DataAgent | `agent` | LLM、VLM、Embedding | 最多一条 |
+| 知识库 | `knowledge` | LLM、VLM、Embedding | 最多一条 |
+
+下面是用已保存凭证创建 DataFlow 模型的请求体示例。
+
+```json
+{
+  "scene": "pipeline",
+  "kind": "LLM",
+  "name": "团队对话模型",
+  "primary": {"credential_id": "凭证 ID", "model_id": "上游模型 ID", "mode": "manual"},
+  "backup": null,
+  "thinking": false,
+  "enabled": true,
+  "settings": {"max_concurrency": 8}
+}
+```
+
+- 主备来源也可传 `connection` 对象，字段与创建凭证相同。内联云凭证和模型一次保存。本地连接存于模型来源，编辑未变更地址的本地连接时，空 Key 保留原值。删除备用来源可提交 `"backup": null`。
+- MinerU 使用 `mineru` 本地提供商，来源省略 `model_id`，模型的 `settings` 填写 `backend`。发现接口返回 `supported: false` 时，页面可切换手动填写。
+- 当 LLM 或 VLM 上游拒绝流式请求的 `stream_options` 时，可在 `settings` 设置 `stream_include_usage: false`。
+- 测试接口按类别发送最小请求，根据上游结果返回状态，测试主备时可分别传 `side`。测试结果属于本次请求，前端更改来源或 Key 后应重测。管理响应以 `has_key` 表示是否配置密钥。
+- 业务用 `GET /model-catalog?scene=pipeline&kind=LLM` 查询可用模型和默认项，使用返回的 `route_name` 作为 `/v1/*` 的 `model`。动态 MinerU 在 `POST /file_parse` 上通过 `X-Model-Route` 选择，使用 URL 编码的调用名。运行时使用主来源，备用来源可单独测试。动态模型用量按稳定配置标识归集。
+
 ## Redis 中的频道与键
 
 频道：
@@ -296,11 +361,11 @@ Content-Type: text/event-stream
 - `llm:stats:dimension:keys`：当前月份使用过的维度统计键集合，跨月时清空
 - `llm:stats:batch_ids:YYYY-MM-DD`：当日已写入的批次标识，最长保留 72 小时，用于避免 Redis 重试时重复计数
 
-统计在请求协程中只做内存聚合，由后台任务批量写入 Redis 并发布 `stats_update`。`/stats` 提供 `by_model`、`by_environment_model`、`by_project_model` 本月汇总以及对应每日指标。监控页保留整体月度汇总、本月环境表和每日环境→项目表，另加每日模型表；后者可按环境或项目查看各模型的输入、输出和总 Token。环境模型用量包含其项目调用。模型统计按请求中的模型名归类，MinerU 按配置的模型名归类；路由失败且无法识别模型的请求只计入全局。旧数据无法补出环境、项目与模型的交叉明细。
+统计在请求协程中只做内存聚合，由后台任务批量写入 Redis 并发布 `stats_update`。`/stats` 提供 `by_model`、`by_environment_model`、`by_project_model` 本月汇总以及对应每日指标。监控页保留整体月度汇总、本月环境表和每日环境→项目表，另加每日模型表；后者可按环境或项目查看各模型的输入、输出和总 Token。环境模型用量包含其项目调用。托管模型用量按稳定配置 ID 归集，监控页用 `/stats` 的 `model_labels` 映射显示当前调用名。旧路由使用原配置名。路由失败且无法识别模型的请求只计入全局。旧数据无法补出环境、项目与模型的交叉明细。
 
 所有 `llm:stats:*` 统计键统一最长保留 72 小时，包括总量、模型/环境/项目聚合、每日明细与批次去重。写入使用 `EXPIRE ... NX`，后续请求不会延长已有键的期限；服务启动时清理过期每日旧键，并为其他旧统计键补齐/缩短 TTL，重启也不会延长既有期限。环境和项目密钥配置 `monitor:*` 不参与统计过期。
 
-`/stats` 汇总是短期缓存值，到期后重新累计；`month` 仅表示当前月份，不能把缓存值当作完整月报。超过每日保留范围的 `/stats?date=...` 返回 HTTP 410。长期报表由 ADP 定时采集每日指标到 `ModelProxyStat`，前端查询 ADP 接口时只读该表。更改 `model.yaml` 不会立即删除统计中已有的模型名；旧模型名会随对应缓存到期消失。仍在运行的模型会继续产生新统计，所以服务有请求时 Redis 不会整体永久为空。
+`/stats` 汇总是短期缓存值，到期后重新累计。`month` 仅表示当前月份，超过每日保留范围的 `/stats?date=...` 返回 HTTP 410。通过接口删除托管模型时，Redis 中该模型的月度、每日、环境及项目维度明细会立即清理。在途请求仍计入整体用量，按模型归集的明细不会重新出现。整体、环境和项目汇总继续反映实际用量，已采集到 ADP 的长期报表保持原样。此前删除的配置以及直接编辑 YAML 移除的路由仍按各自缓存期限过期。
 事件保留原有总数字段，并包含 `by_authorization`、`by_model`、`by_environment_model` 和 `by_project_model` 映射。以后增加统计维度时，可向统计记录器传入新的维度名和值；维度名会自动映射到对应的 Redis Hash。
 Redis 暂时不可用时后台任务会重试；服务退出时最多等待 5 秒完成写入。如果上游没有提供 token usage，就只能记录该次请求的成功或失败，无法准确推算 token。
 
