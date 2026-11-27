@@ -74,7 +74,7 @@ gpt-4o:
 - `openai`：可用于 `POST /v1/chat/completions`
 - `embedding` / `embeddings` / `embdding`：可用于 `POST /v1/embeddings`
 - `mineru`：可用于 `POST /file_parse`，不需要 `model` 或 `api_key`
-- `concurrency`：该上游模型允许同时执行的最大请求数，必须是正整数
+- `concurrency`：该上游模型允许同时执行的最大请求数，必须是正整数；未配置时默认为 `8`
 
 并发池通过 Redis 在所有 Gunicorn worker 之间共享。指向相同 `base_url + upstream_model` 的配置共用同一个池；超出运行槽位的请求会进入内部有界队列，队列已满或等待超时返回 `429`，Redis 不可用时返回 `503`。
 
@@ -99,6 +99,8 @@ qwen3-32b:
   extra_params:
     enable_thinking: false
 ```
+
+代理会移除客户端传入的厂商扩展参数 `enable_thinking`。只有启用了相应思考参数适配的托管路由，或在 `extra_params` 中显式配置了该字段的路由，才会向上游发送它。托管路由的思考开关按上游能力生效。
 
 可在同一层指定 Redis 地址：
 
@@ -286,7 +288,7 @@ Content-Type: text/event-stream
 
 ### 启用与本地测试
 
-- 安装 `requirements.txt`，准备 Redis 和一份有效的 YAML。仅测试动态配置时，可用内容为 `{}` 的独立文件。沿用旧模型时，请确认每条旧路由都已填写正整数 `concurrency`。
+- 安装 `requirements.txt`，准备 Redis 和一份有效的 YAML。仅测试动态配置时，可用内容为 `{}` 的独立文件。旧路由可填写正整数 `concurrency`，省略时默认使用 8。
 - 设置 `MODEL_CONFIG_ENCRYPTION_KEY` 启用管理接口并加密平台凭证。可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 生成 Fernet 密钥。重启要使用同一把才能解密已有凭证。
 - 设置 `MODEL_CONFIG_PATH` 为可写的配置文件路径，并确保服务可以写入它的父目录。本地执行 `python -m src.main` 时，访问 `http://localhost:8082`。
 - 本地联调 ModelConfig 页面时，将 `MODEL_CONFIG_UI_DIR` 指向前端目录。打开代理的 `/model-config/`，页面会自动读取配置。管理接口当前供本地联调，可直接调用。
