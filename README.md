@@ -74,7 +74,7 @@ gpt-4o:
 - `openai`：可用于 `POST /v1/chat/completions`
 - `embedding` / `embeddings` / `embdding`：可用于 `POST /v1/embeddings`
 - `mineru`：可用于 `POST /file_parse`，不需要 `model` 或 `api_key`
-- `concurrency`：该上游模型允许同时执行的最大请求数，必须是正整数
+- `concurrency`：该上游模型允许同时执行的最大请求数，必须是正整数；未配置时默认为 `8`
 
 并发池通过 Redis 在所有 Gunicorn worker 之间共享。指向相同 `base_url + upstream_model` 的配置共用同一个池；超出运行槽位的请求会进入内部有界队列，队列已满或等待超时返回 `429`，Redis 不可用时返回 `503`。
 
@@ -99,6 +99,8 @@ qwen3-32b:
   extra_params:
     enable_thinking: false
 ```
+
+`enable_thinking` 属于厂商扩展参数。代理只会为在 `extra_params` 中明确配置了该字段的模型向上游发送它；其他模型即使客户端请求中携带该字段，也会在转发前自动移除，避免不支持该参数的 OpenAI 兼容接口返回 `unknown_parameter`。
 
 可选高级格式：
 
