@@ -1,6 +1,9 @@
 .env
+.env.model-config
 volumes
 *.pyc
 model.yaml
+model.yaml.lock
+.model.yaml-*
 .idea/
 docs/

@@ -1,0 +1,344 @@
+"""Endpoint and capability rules shared by managed routes and diagnostics."""
+
+import asyncio
+import json
+import re
+import socket
+import struct
+from base64 import b64encode
+from ipaddress import IPv6Address, ip_address, ip_network
+from zlib import compress, crc32
+
+import aiohttp
+from aiohttp.resolver import ThreadedResolver
+from yarl import URL
+
+
+COMMON_MODEL_KINDS = ("LLM", "VLM", "Embedding")
+SCENES = {
+    "pipeline": (*COMMON_MODEL_KINDS, "MinerU"),
+    "knowledge": COMMON_MODEL_KINDS,
+    "agent": COMMON_MODEL_KINDS,
+}
+
+PROVIDERS = {
+    "qwen": ("阿里云百炼", "cloud", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    "openai": ("OpenAI", "cloud", "https://api.openai.com/v1"),
+    "deepseek": ("DeepSeek", "cloud", "https://api.deepseek.com"),
+    "minimax": ("MiniMax", "cloud", "https://api.minimaxi.com/v1"),
+    "stepfunplan": ("阶跃星辰 · Step Plan", "cloud", "https://api.stepfun.com/step_plan/v1"),
+    "stepfun": ("阶跃星辰 · 按量调用", "cloud", "https://api.stepfun.com/v1"),
+    "kimi": ("Kimi（月之暗面）", "cloud", "https://api.moonshot.cn/v1"),
+    "ark": ("火山方舟", "cloud", "https://ark.cn-beijing.volces.com/api/v3"),
+    "tencent": ("腾讯云 TokenHub", "cloud", "https://tokenhub.tencentmaas.com/v1"),
+    "qianfan": ("百度千帆", "cloud", "https://qianfan.baidubce.com/v2"),
+    "gemini": ("Google Gemini", "cloud", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "siliconflow": ("硅基流动", "cloud", "https://api.siliconflow.cn/v1"),
+    "zhipu": ("智谱 GLM", "cloud", "https://open.bigmodel.cn/api/paas/v4"),
+    "openrouter": ("OpenRouter", "cloud", "https://openrouter.ai/api/v1"),
+    "customcloud": ("其他 OpenAI 兼容云平台", "cloud", ""),
+    "ollama": ("Ollama", "local", "http://localhost:11434/v1"),
+    "lmstudio": ("LM Studio", "local", "http://localhost:1234/v1"),
+    "custom": ("本地服务", "local", ""),
+    "mineru": ("MinerU 服务", "local", ""),
+}
+
+ENDPOINTS = {
+    "/v1/chat/completions": "/chat/completions",
+    "/v1/embeddings": "/embeddings",
+    "/v1/responses": "/responses",
+    "/file_parse": "/file_parse",
+}
+
+PUBLIC_IPV6_UNICAST = ip_network("2000::/3")
+PUBLIC_ORIGIN_REQUIRED = "Use a public HTTP or HTTPS upstream, or an allowlisted origin"
+GENERATIVE_REQUEST_PATHS = ("/v1/chat/completions", "/v1/responses")
+QWEN_COMPATIBLE_PROVIDERS = {"qwen", "custom", "customcloud"}
+FIXED_QWEN_VARIANT = re.compile(r"[-:](?:thinking|instruct|ocr|tts|asr)(?:[-:]|$)")
+GPT_OPTIONAL_REASONING = re.compile(
+    r"gpt-5\.(?:1|2|4|5|6)(?:-(?:mini|nano|sol|terra|luna))?(?:-\d{4}-\d{2}-\d{2})?"
+)
+
+
+class ConfigError(Exception):
+    def __init__(self, message, *, status=422, code="invalid_config", field=None, **details):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": str(self), "code": code, **details}
+        if field:
+            self.body["field"] = field
+
+
+def parse_http_url(value):
+    if not isinstance(value, str) or not value.strip() or any(ord(char) < 33 for char in value):
+        raise ValueError("invalid URL")
+    url = URL(value)
+    if (
+        url.scheme not in {"http", "https"} or not url.host or url.user is not None
+        or url.query_string or url.fragment or "?" in value or "#" in value or "\\" in value
+    ):
+        raise ValueError("invalid URL")
+    url.origin()  # Validate the port and authority too.
+    return url
+
+
+def allowed_origins(value):
+    origins = set()
+    for entry in filter(None, map(str.strip, value.split(","))):
+        url = parse_http_url(entry)
+        if url.path != "/":
+            raise ValueError("MODEL_CONFIG_ALLOWED_ORIGINS must contain HTTP origins without paths")
+        origins.add(url.origin())
+    return origins
+
+
+def uses_public_upstream(base_url, extra_origins):
+    return URL(base_url).origin() not in extra_origins
+
+
+def is_public_address(address):
+    try:
+        ip = ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, IPv6Address):
+        if ip.scope_id:
+            return False
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip not in PUBLIC_IPV6_UNICAST or ip.sixtofour or ip.teredo:
+            return False
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+def is_public_host_candidate(host):
+    host = host.rstrip(".")
+    try:
+        ip_address(host)
+    except ValueError:
+        # Some HTTP clients or resolver versions treat noncanonical IPv4 as a literal.
+        if ":" in host or host.replace(".", "").isdigit():
+            return False
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            return "." in host and not host.endswith((".localhost", ".local"))
+        return False
+    return is_public_address(host)
+
+
+class NonPublicUpstreamAddress(OSError):
+    pass
+
+
+class PublicUpstreamResolver(ThreadedResolver):
+    async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
+        addresses = await super().resolve(host, port, family)
+        # Return the checked numeric addresses directly to the connector.
+        if not addresses or any(not is_public_address(result["host"]) for result in addresses):
+            raise NonPublicUpstreamAddress(PUBLIC_ORIGIN_REQUIRED)
+        return addresses
+
+    async def validate(self, base_url, field):
+        url = URL(base_url)
+        host = url.raw_host
+        if is_public_address(host.rstrip(".")):
+            return
+        try:
+            async with asyncio.timeout(5):
+                await self.resolve(host, url.port)
+        except NonPublicUpstreamAddress:
+            raise ConfigError(PUBLIC_ORIGIN_REQUIRED, field=field) from None
+        except TimeoutError:
+            raise ConfigError(
+                "Upstream DNS lookup timed out", status=504, code="upstream_timeout", field=field,
+            ) from None
+        except OSError:
+            raise ConfigError("Could not resolve the upstream hostname", field=field) from None
+
+
+def normalize_base_url(value, extra_origins, field):
+    try:
+        url = parse_http_url(value)
+    except (ValueError, UnicodeError):
+        raise ConfigError("Enter a valid HTTP API root", field=field) from None
+    if any(url.path.rstrip("/").lower().endswith(path) for path in (*ENDPOINTS.values(), "/models")):
+        raise ConfigError("Enter an API root without a request endpoint", field=field)
+    if url.origin() not in extra_origins and not is_public_host_candidate(url.raw_host):
+        raise ConfigError(PUBLIC_ORIGIN_REQUIRED, field=field)
+    return str(url).rstrip("/")
+
+
+def managed_endpoint(base_url, request_path):
+    return base_url + ENDPOINTS[request_path]
+
+
+def auth_headers(api_key):
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+def thinking_params(provider, model_id, thinking, request_path="/v1/chat/completions"):
+    if request_path not in GENERATIVE_REQUEST_PATHS:
+        return {}
+    # Compare the upstream model ID and leave the value sent to the upstream intact.
+    model = model_id.rsplit("/", 1)[-1].casefold().replace("_", "-")
+    if model.startswith(("qwen-3", "qwen-4")):
+        model = "qwen" + model[5:]
+    qwen_series = model == "qwen3" or model.startswith(("qwen3.", "qwen3-", "qwen3:", "qwen4-max"))
+    qwen_alias = model in {"qwen-plus", "qwen-plus-latest", "qwen-flash"} or (
+        model.startswith("qwen-plus-20") and model >= "qwen-plus-2025-04-28"
+    ) or (model.startswith("qwen-flash-20") and model >= "qwen-flash-2025-07-28")
+    if (
+        provider in QWEN_COMPATIBLE_PROVIDERS and (qwen_series or qwen_alias)
+        and not FIXED_QWEN_VARIANT.search(model) and not model.startswith("qwen3.8-2.4t-a95b")
+    ):
+        return {"enable_thinking": thinking}
+    deepseek = model == "deepseek-flash" or model.startswith(("deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash"))
+    ark = provider == "ark" and (deepseek or model.startswith(("doubao-seed-2-", "doubao-seed-evolving")))
+    if ark or (provider == "deepseek" and deepseek and request_path == GENERATIVE_REQUEST_PATHS[0]):
+        return {"thinking": {"type": "enabled" if thinking else "disabled"}}
+    if (provider == "deepseek" and deepseek) or (provider == "openai" and GPT_OPTIONAL_REASONING.fullmatch(model)):
+        effort = "low" if thinking else "none"
+        if request_path == "/v1/responses":
+            return {"reasoning": {"effort": effort}}
+        return {"reasoning_effort": effort}
+    return {}
+
+
+def apply_thinking_params(payload, params):
+    # A provider can accept an additional effort field as an on/off switch.
+    # Drop contradictory effort settings when sending an explicit boolean or type.
+    if "enable_thinking" in params or "thinking" in params:
+        enabled = params.get("enable_thinking") if "enable_thinking" in params else params["thinking"]["type"] == "enabled"
+        if not enabled or payload.get("reasoning_effort") == "none":
+            payload.pop("reasoning_effort", None)
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and "effort" in reasoning:
+            disabled_efforts = ("none", "minimal") if "thinking" in params else ("none",)
+            if not enabled or reasoning["effort"] in disabled_efforts:
+                remaining = {key: value for key, value in reasoning.items() if key != "effort"}
+                if remaining:
+                    payload["reasoning"] = remaining
+                else:
+                    payload.pop("reasoning")
+    for key, value in params.items():
+        existing = payload.get(key)
+        # Enabling the mode provides a default effort; keep a caller's positive effort.
+        if key == "reasoning_effort" and value != "none" and isinstance(existing, str) and existing != "none":
+            continue
+        if key == "reasoning" and isinstance(existing, dict) and value["effort"] != "none":
+            effort = existing.get("effort")
+            if isinstance(effort, str) and effort != "none":
+                continue
+        payload[key] = existing | value if isinstance(existing, dict) and isinstance(value, dict) else value
+
+
+def probe_image():
+    def chunk(kind, data):
+        return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", crc32(kind + data))
+
+    size = 128
+    pixels = (b"\x00" + b"\x55\x88\xbb" * size) * size
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack("!IIBBBBB", size, size, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", compress(pixels))
+    png += chunk(b"IEND", b"")
+    return "data:image/png;base64," + b64encode(png).decode("ascii")
+
+
+def probe_pdf():
+    page = b"BT /F1 18 Tf 30 90 Td (Model Proxy test) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 140] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n" % len(page) + page + b"\nendstream",
+    ]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for index, item in enumerate(objects, 1):
+        offsets.append(len(data))
+        data.extend(b"%d 0 obj\n" % index + item + b"\nendobj\n")
+    xref = len(data)
+    data.extend(b"xref\n0 6\n0000000000 65535 f \n")
+    for offset in offsets:
+        data.extend(b"%010d 00000 n \n" % offset)
+    data.extend(b"trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n%d\n%%%%EOF\n" % xref)
+    return bytes(data)
+
+
+async def read_probe_json(response, limit=2 * 1024 * 1024):
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        if len(body) + len(chunk) > limit:
+            raise ConfigError("Upstream response is too large", status=502, code="upstream_error")
+        body.extend(chunk)
+    try:
+        return json.loads(body)
+    except (ValueError, UnicodeError):
+        raise ConfigError("Upstream returned invalid JSON", status=502, code="upstream_error") from None
+
+
+async def probe(session, connection, api_key, kind, model_id, *, discover, backend, thinking, timeout):
+    base_url = connection["base_url"]
+    headers = auth_headers(api_key)
+    if discover:
+        method, url, options = "GET", base_url + "/models", {}
+    elif kind == "MinerU":
+        form = aiohttp.FormData()
+        form.add_field("files", probe_pdf(), filename="model-proxy-test.pdf", content_type="application/pdf")
+        form.add_field("backend", backend)
+        method, url, options = "POST", managed_endpoint(base_url, "/file_parse"), {"data": form}
+    elif kind == "Embedding":
+        method, url = "POST", managed_endpoint(base_url, "/v1/embeddings")
+        options = {"json": {"model": model_id, "input": "test"}}
+    else:
+        method, url = "POST", managed_endpoint(base_url, "/v1/chat/completions")
+        content = "Reply OK."
+        if kind == "VLM":
+            content = [
+                {"type": "text", "text": "Name the color in this image."},
+                {"type": "image_url", "image_url": {"url": probe_image()}},
+            ]
+        options = {"json": {
+            "model": model_id,
+            "messages": [{"role": "user", "content": content}],
+            "stream": False,
+            "max_tokens": 32,
+            **thinking_params(connection["provider_id"], model_id, thinking),
+        }}
+    try:
+        async with session.request(
+            method, url, headers=headers, allow_redirects=False, timeout=timeout, **options,
+        ) as response:
+            if discover and response.status in {404, 405, 501}:
+                return {"supported": False, "models": []}
+            if not 200 <= response.status < 300:
+                raise ConfigError(
+                    f"Upstream returned HTTP {response.status}", status=502, code="upstream_error",
+                    upstream_status=response.status,
+                )
+            payload = await read_probe_json(response)
+            if discover:
+                rows = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(rows, list):
+                    raise ConfigError("Unsupported model listing format", status=502, code="upstream_error")
+                model_ids = sorted({
+                    row["id"] for row in rows if isinstance(row, dict)
+                    and isinstance(row.get("id"), str) and row["id"]
+                })
+                return {"supported": True, "models": model_ids}
+            expected = {"Embedding": "data", "MinerU": "results"}.get(kind, "choices")
+            if not isinstance(payload, dict) or payload.get("error") or not payload.get(expected):
+                raise ConfigError("Upstream response did not contain a result", status=502, code="upstream_error")
+            return {"success": True}
+    except asyncio.TimeoutError:
+        raise ConfigError("Upstream test timed out", status=504, code="upstream_timeout") from None
+    except aiohttp.ClientConnectorError as error:
+        if isinstance(error.os_error, NonPublicUpstreamAddress):
+            raise ConfigError(PUBLIC_ORIGIN_REQUIRED, field="source.connection.base_url") from None
+        raise ConfigError("Upstream connection failed", status=502, code="upstream_error") from None
+    except aiohttp.ClientError:
+        raise ConfigError("Upstream connection failed", status=502, code="upstream_error") from None

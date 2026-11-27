@@ -2,3 +2,5 @@ aiohttp
 gunicorn
 redis
 PyYAML
+cryptography
+ruamel.yaml
