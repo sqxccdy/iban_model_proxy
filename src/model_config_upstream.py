@@ -52,6 +52,10 @@ ENDPOINTS = {
 
 PUBLIC_IPV6_UNICAST = ip_network("2000::/3")
 PUBLIC_ORIGIN_REQUIRED = "Use a public HTTP or HTTPS upstream, or an allowlisted origin"
+UNSUPPORTED_CATALOG_STATUSES = {404, 405, 501}
+DASHSCOPE_HOSTS = {
+    "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+}
 GENERATIVE_REQUEST_PATHS = ("/v1/chat/completions", "/v1/responses")
 QWEN_COMPATIBLE_PROVIDERS = {"qwen", "custom", "customcloud"}
 FIXED_QWEN_VARIANT = re.compile(r"[-:](?:thinking|instruct|ocr|tts|asr)(?:[-:]|$)")
@@ -281,12 +285,80 @@ async def read_probe_json(response, limit=2 * 1024 * 1024):
         raise ConfigError("Upstream returned invalid JSON", status=502, code="upstream_error") from None
 
 
-async def probe(session, connection, api_key, kind, model_id, *, discover, backend, thinking, timeout):
+async def request_probe_json(session, method, url, headers, timeout, **options):
+    async with session.request(
+        method, url, headers=headers, allow_redirects=False, timeout=timeout, **options,
+    ) as response:
+        if not 200 <= response.status < 300:
+            raise ConfigError(
+                f"Upstream returned HTTP {response.status}", status=502, code="upstream_error",
+                upstream_status=response.status,
+            )
+        return await read_probe_json(response)
+
+
+def catalog_rows(payload, key):
+    rows = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ConfigError("Unsupported model listing format", status=502, code="upstream_error")
+    return rows
+
+
+def catalog_ids(rows, key):
+    return {row[key] for row in rows if isinstance(row, dict) and isinstance(row.get(key), str) and row[key]}
+
+
+async def dashscope_catalog(session, url, headers, timeout):
+    models = set()
+    received = 0
+    for page in range(1, 21):
+        try:
+            payload = await request_probe_json(
+                session, "GET", url, headers, timeout, params={"page_no": page, "page_size": 100},
+            )
+        except ConfigError as error:
+            if page == 1 and error.body.get("upstream_status") in UNSUPPORTED_CATALOG_STATUSES:
+                return None
+            raise
+        output = payload.get("output") if isinstance(payload, dict) else None
+        rows = catalog_rows(output, "models")
+        total = output.get("total")
+        if type(total) is not int or total < 0 or output.get("page_no", page) != page:
+            raise ConfigError("Invalid model listing pagination", status=502, code="upstream_error")
+        models.update(catalog_ids(rows, "model"))
+        received += len(rows)
+        if received >= total:
+            return models
+        if not rows:
+            break
+    raise ConfigError("Upstream returned an incomplete model list", status=502, code="upstream_error")
+
+
+async def discover_models(session, base_url, headers, timeout):
+    url = URL(base_url)
+    host = url.host.rstrip(".")
+    if (
+        url.scheme == "https" and url.path in {"/compatible-mode/v1", "/api/v1"}
+        and (host in DASHSCOPE_HOSTS or host.endswith(".maas.aliyuncs.com"))
+    ):
+        # Keep the configured origin and use DashScope's authenticated native catalog.
+        models = await dashscope_catalog(session, url.with_path("/api/v1/models"), headers, timeout)
+        if models is not None:
+            return {"supported": True, "models": sorted(models)}
+        if url.path == "/api/v1":
+            return {"supported": False, "models": []}
+    try:
+        payload = await request_probe_json(session, "GET", base_url + "/models", headers, timeout)
+    except ConfigError as error:
+        if error.body.get("upstream_status") in UNSUPPORTED_CATALOG_STATUSES:
+            return {"supported": False, "models": []}
+        raise
+    return {"supported": True, "models": sorted(catalog_ids(catalog_rows(payload, "data"), "id"))}
+
+
+async def test_model(session, connection, headers, kind, model_id, backend, thinking, timeout):
     base_url = connection["base_url"]
-    headers = auth_headers(api_key)
-    if discover:
-        method, url, options = "GET", base_url + "/models", {}
-    elif kind == "MinerU":
+    if kind == "MinerU":
         form = aiohttp.FormData()
         form.add_field("files", probe_pdf(), filename="model-proxy-test.pdf", content_type="application/pdf")
         form.add_field("backend", backend)
@@ -309,33 +381,23 @@ async def probe(session, connection, api_key, kind, model_id, *, discover, backe
             "max_tokens": 32,
             **thinking_params(connection["provider_id"], model_id, thinking),
         }}
+    payload = await request_probe_json(session, method, url, headers, timeout, **options)
+    expected = {"Embedding": "data", "MinerU": "results"}.get(kind, "choices")
+    if not isinstance(payload, dict) or payload.get("error") or not payload.get(expected):
+        raise ConfigError("Upstream response did not contain a result", status=502, code="upstream_error")
+    return {"success": True}
+
+
+async def probe(session, connection, api_key, kind, model_id, *, discover, backend, thinking, timeout):
+    headers = auth_headers(api_key)
     try:
-        async with session.request(
-            method, url, headers=headers, allow_redirects=False, timeout=timeout, **options,
-        ) as response:
-            if discover and response.status in {404, 405, 501}:
-                return {"supported": False, "models": []}
-            if not 200 <= response.status < 300:
-                raise ConfigError(
-                    f"Upstream returned HTTP {response.status}", status=502, code="upstream_error",
-                    upstream_status=response.status,
-                )
-            payload = await read_probe_json(response)
-            if discover:
-                rows = payload.get("data") if isinstance(payload, dict) else None
-                if not isinstance(rows, list):
-                    raise ConfigError("Unsupported model listing format", status=502, code="upstream_error")
-                model_ids = sorted({
-                    row["id"] for row in rows if isinstance(row, dict)
-                    and isinstance(row.get("id"), str) and row["id"]
-                })
-                return {"supported": True, "models": model_ids}
-            expected = {"Embedding": "data", "MinerU": "results"}.get(kind, "choices")
-            if not isinstance(payload, dict) or payload.get("error") or not payload.get(expected):
-                raise ConfigError("Upstream response did not contain a result", status=502, code="upstream_error")
-            return {"success": True}
+        if discover:
+            async with asyncio.timeout(timeout.total):
+                return await discover_models(session, connection["base_url"], headers, timeout)
+        return await test_model(session, connection, headers, kind, model_id, backend, thinking, timeout)
     except asyncio.TimeoutError:
-        raise ConfigError("Upstream test timed out", status=504, code="upstream_timeout") from None
+        activity = "model discovery" if discover else "test"
+        raise ConfigError(f"Upstream {activity} timed out", status=504, code="upstream_timeout") from None
     except aiohttp.ClientConnectorError as error:
         if isinstance(error.os_error, NonPublicUpstreamAddress):
             raise ConfigError(PUBLIC_ORIGIN_REQUIRED, field="source.connection.base_url") from None

@@ -507,6 +507,8 @@ class ModelConfigStore:
             connection = mapping(connection, f"{field}.connection")
             provider = connection.get("provider_id")
             source_type = PROVIDERS.get(provider, ("", None, ""))[1] if isinstance(provider, str) else None
+            if discover and source_type and connection.get("name") in (None, ""):
+                connection = {**connection, "name": PROVIDERS[provider][0]}
             if source_type == "cloud" and save:
                 reference, _ = self.add_credential(state, connection, f"{field}.connection")
                 result = {"credential_id": reference}

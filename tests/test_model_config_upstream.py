@@ -1,5 +1,8 @@
+import json
 import socket
 import unittest
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import aiohttp
@@ -7,7 +10,7 @@ from aiohttp.resolver import ThreadedResolver
 
 from src.model_config_upstream import (
     ConfigError, NonPublicUpstreamAddress, PublicUpstreamResolver, allowed_origins,
-    apply_thinking_params, normalize_base_url, thinking_params,
+    apply_thinking_params, normalize_base_url, probe, thinking_params,
 )
 
 
@@ -60,6 +63,56 @@ class PublicResolverTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(aiohttp.ClientConnectorError) as raised:
                     await session.get("http://example.com/v1/models", allow_redirects=False)
                 self.assertIsInstance(raised.exception.os_error, NonPublicUpstreamAddress)
+
+
+class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def discover(self, base_url, replies):
+        self.requests = []
+        replies = iter(replies)
+
+        @asynccontextmanager
+        async def request(method, url, **options):
+            self.requests.append((method, str(url), options))
+            status, payload = next(replies)
+
+            async def chunks(_size):
+                yield json.dumps(payload).encode()
+
+            yield SimpleNamespace(status=status, content=SimpleNamespace(iter_chunked=chunks))
+
+        return await probe(
+            SimpleNamespace(request=request), {"base_url": base_url}, "test-key", "LLM", None,
+            discover=True, backend=None, thinking=False, timeout=aiohttp.ClientTimeout(total=12),
+        )
+
+    async def test_dashscope_uses_same_origin_and_reads_all_pages(self):
+        base = "https://workspace.cn-beijing.maas.aliyuncs.com"
+        result = await self.discover(base + "/compatible-mode/v1", [
+            (200, {"output": {"total": 3, "page_no": 1, "models": [{"model": "qwen"}]}}),
+            (200, {"output": {"total": 3, "page_no": 2, "models": [
+                {"model": "qwen"}, {"model": "embed-1", "name": "Display name"},
+            ]}}),
+        ])
+        self.assertEqual(result, {"supported": True, "models": ["embed-1", "qwen"]})
+        for page, (method, url, options) in enumerate(self.requests, 1):
+            self.assertEqual((method, url), ("GET", base + "/api/v1/models"))
+            self.assertEqual(options["params"]["page_no"], page)
+            self.assertEqual(options["headers"], {"Authorization": "Bearer test-key"})
+            self.assertFalse(options["allow_redirects"])
+
+    async def test_dashscope_can_fall_back_to_compatible_listing(self):
+        base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        result = await self.discover(base, [(404, {}), (200, {"data": [{"id": "qwen"}]})])
+        self.assertEqual(result, {"supported": True, "models": ["qwen"]})
+        self.assertEqual(self.requests[1][1], base + "/models")
+
+    async def test_custom_roots_keep_their_path_and_report_auth_errors(self):
+        base = "https://gateway.example.com/team/compatible-mode/v1"
+        with self.assertRaises(ConfigError) as raised:
+            await self.discover(base, [(401, {})])
+        self.assertEqual(raised.exception.body["upstream_status"], 401)
+        self.assertEqual([request[1] for request in self.requests], [base + "/models"])
+        self.assertEqual(await self.discover(base, [(405, {})]), {"supported": False, "models": []})
 
 
 class ThinkingParamsTests(unittest.TestCase):
