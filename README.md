@@ -295,7 +295,7 @@ Content-Type: text/event-stream
 
 ### 接口契约
 
-下表的管理路径统一以 `/admin/model-config` 开头。读模型或凭证接口返回 `ETag`。修改时原样发送该值作为 `If-Match`，包括双引号。缺少版本返回 `428`，过期版本返回 `412` 并需要重新读取。业务冲突返回 `409`。错误响应包含 `code`、`error`，适用时包含 `field` 或 `references`。保存请求使用 JSON。
+下表的管理路径统一以 `/admin/model-config` 开头。管理接口和 `/model-catalog` 统一返回 `code`、`msg`、`data` 和 `request_id`。成功时 `code` 为 `0`，错误详情使用 `data.field`、`data.references` 等字段。读模型或凭证接口返回 `ETag`。修改时原样发送该值作为 `If-Match`，包括双引号。缺少版本返回 `428`，过期版本返回 `412` 并需要重新读取。业务冲突返回 `409`。保存请求使用 JSON。
 
 | 方法 | 路径 | 主要参数 |
 | --- | --- | --- |
