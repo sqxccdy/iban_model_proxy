@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,15 +24,37 @@ from src.model_config_upstream import (
 MODEL_CONFIG_KEY = web.AppKey("model_config")
 MAX_JSON_BYTES = 256 * 1024
 ADMIN_PREFIX = "/admin/model-config"
+CATALOG_PATH = "/model-catalog"
 
 
-def no_cache_json(data, *, status=200, revision=None, headers=None):
+def no_cache_json(data, *, status=200, code=0, msg="success", revision=None, headers=None):
     result = dict(data)
     response_headers = {"Cache-Control": "no-store", **(headers or {})}
     if revision:
         result["revision"] = revision
         response_headers["ETag"] = f'"{revision}"'
-    return web.json_response(result, status=status, headers=response_headers)
+    return web.json_response({
+        "code": code,
+        "msg": msg,
+        "data": result,
+        "request_id": datetime.now().strftime("%Y%m%d%H%M%S") + uuid4().hex[:8],
+    }, status=status, headers=response_headers)
+
+
+@web.middleware
+async def model_config_http_errors(request, handler):
+    try:
+        return await handler(request)
+    except web.HTTPError as error:
+        path = request.path
+        if path != CATALOG_PATH and path != ADMIN_PREFIX and not path.startswith(ADMIN_PREFIX + "/"):
+            raise
+        headers = {
+            name: value for name, value in error.headers.items()
+            if name.lower() not in {"content-type", "content-length"}
+        }
+        code = {404: "not_found", 405: "method_not_allowed"}.get(error.status, "http_error")
+        return no_cache_json({}, status=error.status, code=code, msg=error.reason, headers=headers)
 
 
 async def json_body(request):
@@ -201,13 +224,15 @@ class ModelConfigAPI:
                 async with self.operations:
                     return await handler(request)
             except ConfigError as error:
-                return no_cache_json(error.body, status=error.status)
+                details = {key: value for key, value in error.body.items() if key not in {"error", "code"}}
+                return no_cache_json(details, status=error.status, code=error.body["code"], msg=str(error))
+            except web.HTTPError:
+                raise
             except Exception:
                 # A YAML exception can include source lines with secrets.
                 logging.error("Model configuration operation failed")
                 return no_cache_json(
-                    {"error": "The configuration file is unavailable", "code": "config_unavailable"},
-                    status=503,
+                    {}, status=503, code="config_unavailable", msg="The configuration file is unavailable",
                 )
 
         return handle
@@ -233,7 +258,7 @@ class ModelConfigAPI:
         ]
         for method, path, handler in routes:
             app.router.add_route(method, ADMIN_PREFIX + path, self.handle_errors(handler))
-        app.router.add_get("/model-catalog", self.catalog)
+        app.router.add_get(CATALOG_PATH, self.handle_errors(self.catalog))
 
     async def read(self):
         return await asyncio.to_thread(self.store.read)
@@ -527,25 +552,16 @@ class ModelConfigAPI:
         return no_cache_json({"side": side, **result}, revision=doc.revision)
 
     async def catalog(self, request):
-        try:
-            scene, kind = request.query.get("scene"), request.query.get("kind")
-            selection(scene, kind)
-            async with self.operations:
-                doc = await self.read()
-            models = [
-                {"id": identifier, "name": model["name"], "kind": model["kind"],
-                 "is_default": model["is_default"], "route_name": model["route_name"]}
-                for identifier, model in doc.state["models"].items() if model["enabled"]
-                and model["scene"] == scene and (kind is None or model["kind"] == kind)
-            ]
-            return no_cache_json({"scene": scene, "models": models})
-        except ConfigError as error:
-            return no_cache_json(error.body, status=error.status)
-        except Exception:
-            logging.error("Model catalog read failed")
-            return no_cache_json(
-                {"error": "The configuration file is unavailable", "code": "config_unavailable"}, status=503,
-            )
+        scene, kind = request.query.get("scene"), request.query.get("kind")
+        selection(scene, kind)
+        doc = await self.read()
+        models = [
+            {"id": identifier, "name": model["name"], "kind": model["kind"],
+             "is_default": model["is_default"], "route_name": model["route_name"]}
+            for identifier, model in doc.state["models"].items() if model["enabled"]
+            and model["scene"] == scene and (kind is None or model["kind"] == kind)
+        ]
+        return no_cache_json({"scene": scene, "models": models})
 
 
 def install_model_config(app, path, parse_legacy):
@@ -556,6 +572,7 @@ def install_model_config(app, path, parse_legacy):
     store = ModelConfigStore(path, key, origins, parse_legacy)
     api = ModelConfigAPI(store)
     app[MODEL_CONFIG_KEY] = api
+    app.middlewares.append(model_config_http_errors)
     app.cleanup_ctx.append(api.lifecycle)
     api.register(app)
 

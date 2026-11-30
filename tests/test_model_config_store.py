@@ -309,11 +309,11 @@ class ModelConfigStoreTests(unittest.TestCase):
             return await api.models(request)
 
         initial = local_model("Team Chat", "main-chat") | {"scene": "agent", "thinking": True}
-        original = json.loads(asyncio.run(add(initial)).body)["model"]
+        original = json.loads(asyncio.run(add(initial)).body)["data"]["model"]
         request = local_model(" team  chat ", "backup-chat") | {"scene": "agent"}
         response = asyncio.run(add(request))
         self.assertEqual(response.status, 200)
-        payload = json.loads(response.body)
+        payload = json.loads(response.body)["data"]
         self.assertTrue(payload["backup_added"])
         self.assertEqual(payload["model"], original | {"backup": {
             **original["primary"], "model_id": "backup-chat",
@@ -333,7 +333,7 @@ class ModelConfigStoreTests(unittest.TestCase):
 
         response = asyncio.run(add(initial | {"scene": "pipeline"}))
         self.assertEqual(response.status, 201)
-        separate = json.loads(response.body)["model"]
+        separate = json.loads(response.body)["data"]["model"]
         self.assertNotEqual(separate["id"], original["id"])
         self.assertEqual(separate["route_name"], "pipeline/Team Chat")
         self.assertIsNone(separate["backup"])
@@ -414,7 +414,7 @@ class ModelConfigStoreTests(unittest.TestCase):
         )
         response = asyncio.run(api.model(request))
         self.assertEqual(response.status, 200)
-        self.assertTrue(json.loads(response.body)["deleted"])
+        self.assertTrue(json.loads(response.body)["data"]["deleted"])
         stats.queue_model_deletion.assert_awaited_once_with("imported", "old-alias")
         stats.delete_model_stats.assert_awaited_once_with("imported", "old-alias")
 
@@ -430,7 +430,7 @@ class ModelConfigStoreTests(unittest.TestCase):
 
         async def categories(query):
             response = await api.models_by_category(SimpleNamespace(query=query))
-            return json.loads(response.body)
+            return json.loads(response.body)["data"]
 
         all_models = asyncio.run(categories({}))
         self.assertEqual(all_models["revision"], self.store.read().revision)
@@ -447,6 +447,36 @@ class ModelConfigStoreTests(unittest.TestCase):
             {model["id"]: model["enabled"] for model in category["models"]},
             {"enabled": True, "disabled": False},
         )
+
+    def test_model_lookup_wraps_success_and_validation_errors(self):
+        self.write(lambda state: self.make_model(state, "one", local_model("Chat one")))
+        api = ModelConfigAPI(self.store)
+
+        async def lookup():
+            api.operations = asyncio.Semaphore(1)
+            handle = api.handle_errors(api.model)
+            found = await handle(SimpleNamespace(method="GET", match_info={"id": "one"}))
+            missing = await handle(SimpleNamespace(method="GET", match_info={"id": "missing"}))
+            invalid_catalog = await api.handle_errors(api.catalog)(SimpleNamespace(query={}))
+            return found, missing, invalid_catalog
+
+        found, missing, invalid_catalog = asyncio.run(lookup())
+        payloads = [json.loads(response.body) for response in (found, missing, invalid_catalog)]
+        request_ids = set()
+        for payload in payloads:
+            self.assertEqual(set(payload), {"code", "msg", "data", "request_id"})
+            self.assertRegex(payload["request_id"], r"^\d{14}[0-9a-f]{8}$")
+            request_ids.add(payload["request_id"])
+        self.assertEqual(len(request_ids), 3)
+        self.assertEqual(found.status, 200)
+        self.assertEqual(payloads[0]["code"], 0)
+        self.assertEqual(payloads[0]["data"]["model"]["id"], "one")
+        self.assertEqual(payloads[0]["data"]["revision"], found.headers["ETag"].strip('"'))
+        self.assertEqual((missing.status, payloads[1]["code"], payloads[1]["msg"]),
+                         (404, "not_found", "Model was not found"))
+        self.assertEqual(payloads[1]["data"], {})
+        self.assertEqual((invalid_catalog.status, payloads[2]["code"], payloads[2]["data"]),
+                         (422, "invalid_config", {"field": "scene"}))
 
     def test_conflicting_route_names_are_not_overwritten_during_migration(self):
         self.path.write_text(
