@@ -115,6 +115,55 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.discover(base, [(405, {})]), {"supported": False, "models": []})
 
 
+class ModelAvailabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def attempt(self, payload, *, kind="LLM", base_url="https://example.com/v1", thinking=False):
+        connection = {"base_url": base_url, "provider_id": "customcloud"}
+        with patch("src.model_config_upstream.request_probe_json", return_value=payload) as request:
+            self.request = request
+            return await probe(
+                None, connection, "test-key", kind, "qwen3.8", discover=False, backend=None,
+                thinking=thinking, timeout=aiohttp.ClientTimeout(total=20),
+            )
+
+    async def test_chat_and_vision_probe_require_visible_output_and_send_selected_model(self):
+        for kind, response in (("LLM", "OK"), ("VLM", [{"type": "text", "text": "Blue"}])):
+            with self.subTest(kind=kind):
+                result = await self.attempt({"choices": [{"message": {"content": response}}]}, kind=kind, thinking=True)
+                self.assertEqual(result, {"success": True})
+                args, kwargs = self.request.await_args
+                self.assertEqual(args[1:3], ("POST", "https://example.com/v1/chat/completions"))
+                body = kwargs["json"]
+                self.assertEqual(body["model"], "qwen3.8")
+                self.assertTrue(body["enable_thinking"])
+                self.assertFalse(body["stream"])
+                if kind == "VLM":
+                    self.assertEqual(body["messages"][0]["content"][1]["type"], "image_url")
+
+    async def test_chat_does_not_pass_with_an_empty_or_reasoning_only_response(self):
+        for choice, reason in (
+            ({"message": {"content": " "}, "finish_reason": "stop"}, "no_output"),
+            ({"message": {"reasoning_content": "thinking"}, "finish_reason": "length"}, "output_limit"),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(ConfigError) as raised:
+                await self.attempt({"choices": [choice]})
+            self.assertEqual(raised.exception.body["reason"], reason)
+
+    async def test_embedding_requires_a_nonempty_finite_vector(self):
+        result = await self.attempt({"data": [{"embedding": [0.0, 0.1]}]}, kind="Embedding")
+        self.assertTrue(result["success"])
+        self.assertEqual(self.request.await_args.args[2], "https://example.com/v1/embeddings")
+        for vector in ([], [True], [float("nan")]):
+            with self.subTest(vector=vector), self.assertRaises(ConfigError) as raised:
+                await self.attempt({"data": [{"embedding": vector}]}, kind="Embedding")
+            self.assertEqual(raised.exception.body["reason"], "no_output")
+
+    async def test_openai_chat_probe_uses_max_completion_tokens(self):
+        await self.attempt({"choices": [{"message": {"content": "OK"}}]}, base_url="https://api.openai.com/v1")
+        request = self.request.await_args.kwargs["json"]
+        self.assertIn("max_completion_tokens", request)
+        self.assertNotIn("max_tokens", request)
+
+
 class ThinkingParamsTests(unittest.TestCase):
     def test_qwen_uses_the_upstream_id_for_cloud_and_compatible_gateways(self):
         for provider, model_id in (

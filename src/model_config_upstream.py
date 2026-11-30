@@ -7,6 +7,7 @@ import socket
 import struct
 from base64 import b64encode
 from ipaddress import IPv6Address, ip_address, ip_network
+from math import isfinite
 from zlib import compress, crc32
 
 import aiohttp
@@ -356,6 +357,42 @@ async def discover_models(session, base_url, headers, timeout):
     return {"supported": True, "models": sorted(catalog_ids(catalog_rows(payload, "data"), "id"))}
 
 
+def chat_has_output(choice):
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return bool(content.strip())
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip()
+        for part in content
+    )
+
+
+def model_test_failure(kind, payload):
+    if not isinstance(payload, dict) or payload.get("error"):
+        return "invalid_response"
+    if kind == "Embedding":
+        rows = payload.get("data")
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            return "no_output"
+        vector = rows[0].get("embedding")
+        if isinstance(vector, list) and vector and all(
+            type(value) is int or (type(value) is float and isfinite(value)) for value in vector
+        ):
+            return None
+    elif kind == "MinerU":
+        if payload.get("results"):
+            return None
+    else:
+        rows = payload.get("choices")
+        choices = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        if any(chat_has_output(choice) for choice in choices):
+            return None
+        if any(choice.get("finish_reason") == "length" for choice in choices):
+            return "output_limit"
+    return "no_output"
+
+
 async def test_model(session, connection, headers, kind, model_id, backend, thinking, timeout):
     base_url = connection["base_url"]
     if kind == "MinerU":
@@ -368,6 +405,7 @@ async def test_model(session, connection, headers, kind, model_id, backend, thin
         options = {"json": {"model": model_id, "input": "test"}}
     else:
         method, url = "POST", managed_endpoint(base_url, "/v1/chat/completions")
+        token_parameter = "max_completion_tokens" if URL(base_url).host == "api.openai.com" else "max_tokens"
         content = "Reply OK."
         if kind == "VLM":
             content = [
@@ -378,13 +416,14 @@ async def test_model(session, connection, headers, kind, model_id, backend, thin
             "model": model_id,
             "messages": [{"role": "user", "content": content}],
             "stream": False,
-            "max_tokens": 32,
+            token_parameter: 512 if thinking else 128,
             **thinking_params(connection["provider_id"], model_id, thinking),
         }}
     payload = await request_probe_json(session, method, url, headers, timeout, **options)
-    expected = {"Embedding": "data", "MinerU": "results"}.get(kind, "choices")
-    if not isinstance(payload, dict) or payload.get("error") or not payload.get(expected):
-        raise ConfigError("Upstream response did not contain a result", status=502, code="upstream_error")
+    if reason := model_test_failure(kind, payload):
+        raise ConfigError(
+            "Upstream returned no usable model output", status=502, code="upstream_error", reason=reason,
+        )
     return {"success": True}
 
 

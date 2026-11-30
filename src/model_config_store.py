@@ -489,7 +489,7 @@ class ModelConfigStore:
         state["credentials"][identifier] = connection
         return identifier, connection
 
-    def source(self, state, payload, kind, field, *, prior=None, save=False, discover=False):
+    def source(self, state, payload, kind, field, *, prior=None, save=False, diagnostic=None):
         source = mapping(payload, field)
         if set(source) - {"credential_id", "connection", "model_id", "mode"}:
             raise ConfigError("Unknown source fields", field=field)
@@ -507,7 +507,7 @@ class ModelConfigStore:
             connection = mapping(connection, f"{field}.connection")
             provider = connection.get("provider_id")
             source_type = PROVIDERS.get(provider, ("", None, ""))[1] if isinstance(provider, str) else None
-            if discover and source_type and connection.get("name") in (None, ""):
+            if diagnostic and source_type and connection.get("name") in (None, ""):
                 connection = {**connection, "name": PROVIDERS[provider][0]}
             if source_type == "cloud" and save:
                 reference, _ = self.add_credential(state, connection, f"{field}.connection")
@@ -522,7 +522,7 @@ class ModelConfigStore:
         if (provider == "mineru") != (kind == "MinerU"):
             raise ConfigError("MinerU requires a MinerU local service", field=field)
         if kind != "MinerU":
-            if not discover:
+            if diagnostic != "discover":
                 result["model_id"] = required_text(source.get("model_id"), f"{field}.model_id")
             mode = source.get("mode", "list")
             if mode not in ("list", "manual"):
