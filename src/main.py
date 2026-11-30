@@ -50,6 +50,7 @@ CONFIG_PATH = Path(os.environ.get("MODEL_CONFIG_PATH") or Path(__file__).resolve
 DEFAULT_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 MAX_UPLOAD_SIZE = int(os.environ.get("MAX_UPLOAD_SIZE", str(1024 * 1024 * 1024)))
 DEFAULT_MINERU_BACKEND = "vlm-engine"
+DEFAULT_MODEL_CONCURRENCY = 8
 MODEL_POOL_KEY_PREFIX = "model:proxy:pool"
 MODEL_POOL_LEASE_MS = 330_000
 MODEL_POOL_WAIT_SECONDS = 15
@@ -141,7 +142,7 @@ def parse_model_config(raw_config, *, allow_empty=False) -> dict:
         upstream_model = model_config.get("upstream_model") or request_model
         extra_params = model_config.get("extra_params") or {}
         stream_include_usage = model_config.get("stream_include_usage", True)
-        concurrency = model_config.get("concurrency")
+        concurrency = model_config.get("concurrency", DEFAULT_MODEL_CONCURRENCY)
 
         if not base_url:
             raise RuntimeError(f"Model '{request_model}' missing base_url")
@@ -547,6 +548,8 @@ async def proxy_json_request(request, upstream_path: str):
             stream_options = dict(stream_options)
             upstream_req["stream_options"] = stream_options
             stream_options.setdefault("include_usage", True)
+    # The proxy sets this vendor extension only through the route configuration.
+    upstream_req.pop("enable_thinking", None)
     if route["extra_params"]:
         upstream_req.update(route["extra_params"])
     if (thinking_by_path := route.get("thinking_params")) and (thinking := thinking_by_path.get(upstream_path)):
