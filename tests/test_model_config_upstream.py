@@ -66,7 +66,7 @@ class PublicResolverTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def discover(self, base_url, replies):
+    async def discover(self, base_url, replies, *, kind="LLM", provider="customcloud"):
         self.requests = []
         replies = iter(replies)
 
@@ -81,30 +81,82 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             yield SimpleNamespace(status=status, content=SimpleNamespace(iter_chunked=chunks))
 
         return await probe(
-            SimpleNamespace(request=request), {"base_url": base_url}, "test-key", "LLM", None,
+            SimpleNamespace(request=request), {"base_url": base_url, "provider_id": provider}, "test-key", kind, None,
             discover=True, backend=None, thinking=False, timeout=aiohttp.ClientTimeout(total=12),
         )
 
     async def test_dashscope_uses_same_origin_and_reads_all_pages(self):
         base = "https://workspace.cn-beijing.maas.aliyuncs.com"
-        result = await self.discover(base + "/compatible-mode/v1", [
-            (200, {"output": {"total": 3, "page_no": 1, "models": [{"model": "qwen"}]}}),
-            (200, {"output": {"total": 3, "page_no": 2, "models": [
-                {"model": "qwen"}, {"model": "embed-1", "name": "Display name"},
+        result = await self.discover(base + "/api/v1", [
+            (200, {"output": {"total": 4, "page_no": 1, "models": [
+                {"model": "supported", "capabilities": ["ME"]},
+                {"model": "other-kind", "capabilities": ["TG"]},
             ]}}),
-        ])
-        self.assertEqual(result, {"supported": True, "models": ["embed-1", "qwen"]})
+            (200, {"output": {"total": 4, "page_no": 2, "models": [
+                {"model": "supported", "capabilities": ["ME"]},
+                {"model": "embed-1", "capabilities": ["TR"], "name": "Display name"},
+            ]}}),
+        ], kind="Embedding")
+        self.assertEqual(result, {"supported": True, "models": ["embed-1", "supported"]})
         for page, (method, url, options) in enumerate(self.requests, 1):
             self.assertEqual((method, url), ("GET", base + "/api/v1/models"))
             self.assertEqual(options["params"]["page_no"], page)
+            self.assertEqual(options["params"]["capabilities"], ("TR", "ME"))
             self.assertEqual(options["headers"], {"Authorization": "Bearer test-key"})
             self.assertFalse(options["allow_redirects"])
 
-    async def test_dashscope_can_fall_back_to_compatible_listing(self):
+    async def test_dashscope_compatible_catalog_controls_candidates(self):
         base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        result = await self.discover(base, [(404, {}), (200, {"data": [{"id": "qwen"}]})])
-        self.assertEqual(result, {"supported": True, "models": ["qwen"]})
-        self.assertEqual(self.requests[1][1], base + "/models")
+        result = await self.discover(base, [
+            (200, {"data": [{"id": "shared"}, {"id": "unknown"}, {"id": "other-kind", "domain": "Embedding"}]}),
+            (200, {"output": {"total": 3, "models": [
+                {"model": "shared", "capabilities": ["TG"]}, {"model": "native-only", "capabilities": ["TG"]},
+                {"model": "other-kind", "capabilities": ["TG"]},
+            ]}}),
+        ])
+        self.assertEqual(result, {"supported": True, "models": ["shared"]})
+        self.assertEqual([request[1] for request in self.requests], [
+            base + "/models", "https://dashscope.aliyuncs.com/api/v1/models",
+        ])
+
+    async def test_dashscope_compatible_catalog_keeps_typed_models_when_metadata_is_denied(self):
+        result = await self.discover("https://dashscope.aliyuncs.com/compatible-mode/v1", [
+            (200, {"data": [{"id": "typed", "type": "LLM"}, {"id": "unknown"}]}),
+            (403, {}),
+        ])
+        self.assertEqual(result, {"supported": True, "models": ["typed"]})
+
+    async def test_ark_filters_exactly_by_domain(self):
+        result = await self.discover("https://ark.cn-beijing.volces.com/api/v3", [(200, {"data": [
+            {"id": "vision", "domain": "VLM"}, {"id": "embed", "domain": "Embedding"},
+            {"id": "chat", "domain": "LLM"}, {"id": "missing", "output_modalities": ["embedding"]},
+        ]})], kind="Embedding", provider="ark")
+        self.assertEqual(result, {"supported": True, "models": ["embed"]})
+
+    async def test_openrouter_sends_the_requested_modalities(self):
+        base = "https://openrouter.ai/api/v1"
+        for kind, params in (
+            ("LLM", {"output_modalities": "text"}),
+            ("VLM", {"input_modalities": "image", "output_modalities": "text"}),
+            ("Embedding", {"output_modalities": "embeddings"}),
+        ):
+            with self.subTest(kind=kind):
+                result = await self.discover(base, [(200, {"data": [{"id": "result"}]})], kind=kind)
+                self.assertEqual(result, {"supported": True, "models": ["result"]})
+                self.assertEqual(self.requests[0][1], base + "/models")
+                self.assertEqual(self.requests[0][2]["params"], params)
+
+    async def test_generic_catalog_uses_type_metadata_and_omits_unknowns(self):
+        base = "https://gateway.example.com/v1"
+        payload = {"data": [
+            {"id": "vision", "modalities": {"input": ["image/png"], "output": ["text"]}},
+            {"id": "chat", "input_modalities": ["text"], "output_modalities": ["text"]},
+            {"id": "vector", "model_type": "embedding"}, {"id": "unknown"},
+        ]}
+        for kind, expected in (("LLM", ["chat", "vision"]), ("VLM", ["vision"]), ("Embedding", ["vector"])):
+            with self.subTest(kind=kind):
+                result = await self.discover(base, [(200, payload)], kind=kind)
+                self.assertEqual(result, {"supported": True, "models": expected})
 
     async def test_custom_roots_keep_their_path_and_report_auth_errors(self):
         base = "https://gateway.example.com/team/compatible-mode/v1"
@@ -162,6 +214,70 @@ class ModelAvailabilityTests(unittest.IsolatedAsyncioTestCase):
         request = self.request.await_args.kwargs["json"]
         self.assertIn("max_completion_tokens", request)
         self.assertNotIn("max_tokens", request)
+
+
+class ModelPaymentTests(unittest.IsolatedAsyncioTestCase):
+    async def probe_response(self, status, payload, *, provider="customcloud", discover=False):
+        @asynccontextmanager
+        async def request(*args, **options):
+            async def chunks(_size):
+                yield payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+            yield SimpleNamespace(status=status, content=SimpleNamespace(iter_chunked=chunks))
+
+        return await probe(
+            SimpleNamespace(request=request), {"base_url": "https://example.com/v1", "provider_id": provider},
+            "test-key", "LLM", "demo", discover=discover, backend=None,
+            thinking=False, timeout=aiohttp.ClientTimeout(total=20),
+        )
+
+    async def test_recognizes_balance_errors_without_exposing_upstream_details(self):
+        cases = (
+            (402, b"non-JSON private upstream detail", "deepseek"),
+            (403, {"error": {"code": "AccountOverdueError", "message": "private upstream detail"}}, "ark"),
+            (403, {"code": "Arrearage", "message": "private upstream detail"}, "qwen"),
+            (429, {"error": {"type": "insufficient_quota", "message": "private upstream detail"}}, "openai"),
+            (429, {"error": {"code": "credit_balance_exhausted"}}, "customcloud"),
+            (200, {"error": {"code": 402, "message": "private upstream detail"}}, "openrouter"),
+            (403, {"error": {"message": "Insufficient credits. private upstream detail"}}, "customcloud"),
+        )
+        for status, payload, provider in cases:
+            with self.subTest(status=status, provider=provider):
+                with self.assertRaises(ConfigError) as raised:
+                    await self.probe_response(status, payload, provider=provider)
+                error = raised.exception
+                self.assertEqual(error.status, 502)
+                self.assertEqual(error.body["code"], "upstream_error")
+                self.assertEqual(error.body["reason"], "payment_required")
+                self.assertEqual(error.body["upstream_status"], status)
+                self.assertIn("更换余额充足的 API Key", str(error))
+                self.assertNotIn("private upstream detail", str(error.body))
+
+    async def test_distinguishes_rate_limits_and_authentication_from_payment_errors(self):
+        for status, payload, provider in (
+            (429, {"error": {"code": "rate_limit_exceeded"}}, "openai"),
+            (429, {"error": {"code": "insufficient_quota"}}, "qwen"),
+            (401, {"error": {"code": "invalid_api_key"}}, "openai"),
+            (403, {"code": "AccessDenied", "message": "The key lacks model permissions"}, "qwen"),
+        ):
+            with self.subTest(status=status, provider=provider), self.assertRaises(ConfigError) as raised:
+                await self.probe_response(status, payload, provider=provider)
+            self.assertEqual(raised.exception.body["upstream_status"], status)
+            self.assertNotIn("reason", raised.exception.body)
+
+    async def test_openrouter_temporary_billing_limit_remains_retryable(self):
+        with self.assertRaises(ConfigError) as raised:
+            await self.probe_response(402, {"error": {
+                "code": 402, "metadata": {"limit_source": "openrouter_in_flight_budget"},
+            }}, provider="openrouter")
+        self.assertEqual(raised.exception.body["reason"], "rate_limited")
+
+    async def test_discovery_keeps_its_existing_upstream_error(self):
+        with self.assertRaises(ConfigError) as raised:
+            await self.probe_response(402, {"code": "insufficient_balance"}, discover=True)
+        self.assertEqual(raised.exception.body, {
+            "code": "upstream_error", "error": "Upstream returned HTTP 402", "upstream_status": 402,
+        })
 
 
 class ThinkingParamsTests(unittest.TestCase):
