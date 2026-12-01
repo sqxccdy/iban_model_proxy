@@ -7,6 +7,7 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web
@@ -25,6 +26,15 @@ MODEL_CONFIG_KEY = web.AppKey("model_config")
 MAX_JSON_BYTES = 256 * 1024
 ADMIN_PREFIX = "/admin/model-config"
 CATALOG_PATH = "/model-catalog"
+TEST_FAILURE_REASONS = {
+    400: "request_rejected",
+    401: "invalid_credential",
+    402: "payment_required",
+    403: "permission_denied",
+    404: "model_or_endpoint_not_found",
+    422: "request_rejected",
+    429: "rate_limited",
+}
 
 
 def no_cache_json(data, *, status=200, code=0, msg="success", revision=None, headers=None):
@@ -532,7 +542,8 @@ class ModelConfigAPI:
         prior_source = previous[side] if previous else None
         if "source" in body:
             source = self.store.source(
-                state, body["source"], kind, "source", prior=prior_source, discover=discover,
+                state, body["source"], kind, "source", prior=prior_source,
+                diagnostic="discover" if discover else "test",
             )
         elif prior_source and previous["kind"] == kind:
             source = prior_source
@@ -545,11 +556,31 @@ class ModelConfigAPI:
         connection = self.store.resolve_connection(state, source)
         self.store.check_connection(connection, PROVIDERS[connection["provider_id"]][1])
         session = self.session_for(uses_public_upstream(connection["base_url"], self.store.extra_origins))
-        result = await probe(
-            session, connection, self.store.reveal_key(connection), kind, source.get("model_id"),
-            discover=discover, backend=backend, thinking=thinking, timeout=ClientTimeout(total=12),
-        )
-        return no_cache_json({"side": side, **result}, revision=doc.revision)
+        model_id = source.get("model_id")
+        details = {"side": side}
+        if not discover:
+            details["kind"] = kind
+            if model_id is not None:
+                details["model_id"] = model_id
+        started = monotonic()
+        try:
+            result = await probe(
+                session, connection, self.store.reveal_key(connection), kind, model_id,
+                discover=discover, backend=backend, thinking=thinking,
+                timeout=ClientTimeout(total=12 if discover else 20),
+            )
+        except ConfigError as error:
+            code = error.body["code"]
+            if not discover and code in {"upstream_error", "upstream_timeout"}:
+                reason = "timeout" if code == "upstream_timeout" else TEST_FAILURE_REASONS.get(
+                    error.body.get("upstream_status"), "upstream_failure",
+                )
+                error.body.setdefault("reason", reason)
+                error.body.update(details, latency_ms=round((monotonic() - started) * 1000))
+            raise
+        if not discover:
+            details["latency_ms"] = round((monotonic() - started) * 1000)
+        return no_cache_json({**details, **result}, revision=doc.revision)
 
     async def catalog(self, request):
         scene, kind = request.query.get("scene"), request.query.get("kind")
