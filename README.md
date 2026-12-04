@@ -289,11 +289,11 @@ Content-Type: text/event-stream
 ### 启用与本地测试
 
 - 安装 `requirements.txt`，准备 Redis 和一份有效的 YAML。仅测试动态配置时，可用内容为 `{}` 的独立文件。旧路由可填写正整数 `concurrency`，省略时默认使用 8。
-- 设置 `MODEL_CONFIG_ENCRYPTION_KEY` 启用管理接口并加密平台凭证。可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 生成 Fernet 密钥。重启要使用同一把才能解密已有凭证。
-- 设置 `MODEL_CONFIG_PATH` 为可写的配置文件路径，并确保服务可以写入它的父目录。本地执行 `python -m src.main` 时，访问 `http://localhost:8082`。
+- 模型配置管理接口默认启用。首次启动会自动生成加密密钥：Docker Compose 保存到项目的 `volumes/model_config.key`，本地运行保存到 `model.yaml` 同级的 `volumes/model_config.key`；后续重启自动复用。该文件用于解密已保存的平台 API Key，不要删除或提交。确需外部管理密钥时仍可设置 `MODEL_CONFIG_ENCRYPTION_KEY` 覆盖自动密钥。
+- Docker Compose 固定读取并写回项目根目录的 `model.yaml`，不需要设置 `MODEL_CONFIG_MOUNT` 或 `MODEL_CONFIG_PATH`。本地执行 `python -m src.main` 时也直接使用项目根目录 `model.yaml`，访问 `http://localhost:8082`。
 - 本地联调 ModelConfig 页面时，将 `MODEL_CONFIG_UI_DIR` 指向前端目录。打开代理的 `/model-config/`，页面会自动读取配置。管理接口当前供本地联调，可直接调用。
-- Docker Compose 下，把 YAML 放进专用目录，例如 `./model-config/model.yaml`。设置 `MODEL_CONFIG_MOUNT=./model-config:/app/config` 和 `MODEL_CONFIG_PATH=/app/config/model.yaml`。先用 `docker build -t iban-model-proxy:local .` 构建当前代码，再用 `MODEL_PROXY_IMAGE=iban-model-proxy:local docker compose up -d` 启动，在端口 `8000` 测试。默认挂载方式仍用于旧配置只读启动。
-- 公网 HTTP 和 HTTPS 上游可直接添加，包括自定义云平台。后端保存新增地址时检查 DNS，发现模型、测试和转发在建立连接时只使用经校验的公网 IP。本地、内网上游仍需通过 `MODEL_CONFIG_ALLOWED_ORIGINS` 放行，例如 `http://mineru:8000,https://gateway.internal`。白名单填写协议、主机和端口，`base_url` 保留 API 路径前缀，例如 `/compatible-mode/v1`。托管请求禁用自动重定向。HTTP 请求中的 API Key 和数据以明文传输。
+- Docker Compose 已配置为构建当前源码，执行 `docker compose up -d --build` 即可启动，在端口 `8000` 测试；需要推送指定镜像名时再设置 `MODEL_PROXY_IMAGE`。
+- 公网、本地和内网 HTTP/HTTPS 上游均可直接添加，不需要白名单。`base_url` 可保留 API 路径前缀，例如 `/compatible-mode/v1`。托管请求禁用自动重定向。HTTP 请求中的 API Key 和数据以明文传输。
 
 ### 接口契约
 

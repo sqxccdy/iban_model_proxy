@@ -111,13 +111,13 @@ def allowed_origins(value):
     for entry in filter(None, map(str.strip, value.split(","))):
         url = parse_http_url(entry)
         if url.path != "/":
-            raise ValueError("MODEL_CONFIG_ALLOWED_ORIGINS must contain HTTP origins without paths")
+            raise ValueError("allowed_origins must contain HTTP origins without paths")
         origins.add(url.origin())
     return origins
 
 
 def uses_public_upstream(base_url, extra_origins):
-    return URL(base_url).origin() not in extra_origins
+    return False
 
 
 def is_public_address(address):
@@ -188,8 +188,6 @@ def normalize_base_url(value, extra_origins, field):
         raise ConfigError("Enter a valid HTTP API root", field=field) from None
     if any(url.path.rstrip("/").lower().endswith(path) for path in (*ENDPOINTS.values(), "/models")):
         raise ConfigError("Enter an API root without a request endpoint", field=field)
-    if url.origin() not in extra_origins and not is_public_host_candidate(url.raw_host):
-        raise ConfigError(PUBLIC_ORIGIN_REQUIRED, field=field)
     return str(url).rstrip("/")
 
 
