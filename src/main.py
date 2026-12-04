@@ -30,8 +30,13 @@ from src.key_registry import (
     authorization_stats_id, get_authorization_mappings, get_project_mappings,
     get_authorization_context, mutate_registry,
 )
-from src.model_config_api import MODEL_CONFIG_KEY, install_model_config
-from src.model_config_store import legacy_model_entries, managed_schema_version
+from src.model_config_api import (
+    MODEL_CONFIG_KEY,
+    ModelConfigAPI,
+    load_or_create_encryption_key,
+    model_config_http_errors,
+)
+from src.model_config_store import ModelConfigStore, legacy_model_entries, managed_schema_version
 from src.model_config_upstream import apply_thinking_params, auth_headers, managed_endpoint
 
 logging.basicConfig(level=logging.INFO)
@@ -46,7 +51,13 @@ STATS_BATCH_IDS = "llm:stats:batch_ids"
 REALTIME_STATS_CHANNEL = "llm:stats:realtime"
 PROXY_REQUEST_PATHS = {"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/file_parse"}
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-CONFIG_PATH = Path(os.environ.get("MODEL_CONFIG_PATH") or Path(__file__).resolve().parent.parent / "model.yaml")
+PROJECT_CONFIG_PATH = Path("/app/config/model.yaml")
+DEFAULT_CONFIG_PATH = (
+    PROJECT_CONFIG_PATH
+    if PROJECT_CONFIG_PATH.exists()
+    else Path(__file__).resolve().parent.parent / "model.yaml"
+)
+CONFIG_PATH = Path(os.environ.get("MODEL_CONFIG_PATH") or DEFAULT_CONFIG_PATH)
 DEFAULT_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 MAX_UPLOAD_SIZE = int(os.environ.get("MAX_UPLOAD_SIZE", str(1024 * 1024 * 1024)))
 DEFAULT_MINERU_BACKEND = "vlm-engine"
@@ -119,7 +130,7 @@ def load_model_config() -> dict:
     with CONFIG_PATH.open("r", encoding="utf-8") as file:
         raw_config = yaml.safe_load(file) or {}
 
-    return parse_model_config(raw_config, allow_empty=bool(os.environ.get("MODEL_CONFIG_ENCRYPTION_KEY")))
+    return parse_model_config(raw_config, allow_empty=True)
 
 
 def parse_model_config(raw_config, *, allow_empty=False) -> dict:
@@ -947,10 +958,25 @@ async def cleanup(app):
     await app["client_session"].close()
 
 
+model_config_store = ModelConfigStore(
+    CONFIG_PATH,
+    load_or_create_encryption_key(CONFIG_PATH),
+    set(),
+    parse_model_config,
+)
+model_config_api = ModelConfigAPI(model_config_store)
+
 app = web.Application(
-    middlewares=[request_log_middleware, conn_broadcast_middleware, model_concurrency_pool_middleware],
+    middlewares=[
+        request_log_middleware,
+        conn_broadcast_middleware,
+        model_concurrency_pool_middleware,
+        model_config_http_errors,
+    ],
     client_max_size=MAX_UPLOAD_SIZE,
 )
+app[MODEL_CONFIG_KEY] = model_config_api
+app.cleanup_ctx.append(model_config_api.lifecycle)
 app.router.add_post("/v1/chat/completions", chat)
 app.router.add_post("/v1/responses", responses)
 app.router.add_post("/v1/embeddings", embeddings)
@@ -965,7 +991,38 @@ app.router.add_post("/project-mappings", project_mappings)
 app.router.add_delete("/project-mappings", project_mappings)
 app.router.add_get("/", monitor)
 app.router.add_get("/monitor", monitor)
-install_model_config(app, CONFIG_PATH, parse_model_config)
+app.router.add_get("/admin/model-config/providers", model_config_api.handle_errors(model_config_api.providers))
+app.router.add_get("/admin/model-config/credentials", model_config_api.handle_errors(model_config_api.credentials))
+app.router.add_post("/admin/model-config/credentials", model_config_api.handle_errors(model_config_api.credentials))
+app.router.add_patch("/admin/model-config/credentials/{id}", model_config_api.handle_errors(model_config_api.credential))
+app.router.add_delete("/admin/model-config/credentials/{id}", model_config_api.handle_errors(model_config_api.credential))
+app.router.add_get("/admin/model-config/models", model_config_api.handle_errors(model_config_api.models))
+app.router.add_post("/admin/model-config/models", model_config_api.handle_errors(model_config_api.models))
+app.router.add_get("/admin/model-config/models/by-category", model_config_api.handle_errors(model_config_api.models_by_category))
+app.router.add_get("/admin/model-config/models/{id}", model_config_api.handle_errors(model_config_api.model))
+app.router.add_patch("/admin/model-config/models/{id}", model_config_api.handle_errors(model_config_api.model))
+app.router.add_delete("/admin/model-config/models/{id}", model_config_api.handle_errors(model_config_api.model))
+app.router.add_put("/admin/model-config/models/{id}/default", model_config_api.handle_errors(model_config_api.model_default))
+app.router.add_post("/admin/model-config/models/{id}/disable", model_config_api.handle_errors(model_config_api.disable_model))
+app.router.add_put("/admin/model-config/defaults/{scene}/{kind}", model_config_api.handle_errors(model_config_api.default_model))
+app.router.add_post("/admin/model-config/discover", model_config_api.handle_errors(model_config_api.diagnostics))
+app.router.add_post("/admin/model-config/test", model_config_api.handle_errors(model_config_api.diagnostics))
+app.router.add_get("/model-catalog", model_config_api.handle_errors(model_config_api.catalog))
+
+if model_config_ui_dir := os.environ.get("MODEL_CONFIG_UI_DIR"):
+    model_config_ui_root = Path(model_config_ui_dir)
+    model_config_ui_assets = ("index.html", "app.js", "style.css")
+    if any(not (model_config_ui_root / asset).is_file() for asset in model_config_ui_assets):
+        raise RuntimeError("MODEL_CONFIG_UI_DIR must contain index.html, app.js and style.css")
+
+    async def model_config_ui(request):
+        asset = request.match_info.get("asset", "index.html")
+        if asset not in model_config_ui_assets:
+            raise web.HTTPNotFound()
+        return web.FileResponse(model_config_ui_root / asset, headers={"Cache-Control": "no-cache"})
+
+    app.router.add_get("/model-config/", model_config_ui)
+    app.router.add_get("/model-config/{asset}", model_config_ui)
 
 app.on_startup.append(startup)
 app.on_cleanup.append(cleanup)

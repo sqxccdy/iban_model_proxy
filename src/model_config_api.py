@@ -1,6 +1,7 @@
 """Model configuration endpoints and the per-worker routing snapshot."""
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ from src.model_config_store import (
     normalized_name, public_connection, public_model, required_text, selection,
 )
 from src.model_config_upstream import (
-    PROVIDERS, SCENES, ConfigError, PublicUpstreamResolver, allowed_origins,
+    PROVIDERS, SCENES, ConfigError, PublicUpstreamResolver,
     normalize_base_url, probe, uses_public_upstream,
 )
 
@@ -26,6 +27,7 @@ MODEL_CONFIG_KEY = web.AppKey("model_config")
 MAX_JSON_BYTES = 256 * 1024
 ADMIN_PREFIX = "/admin/model-config"
 CATALOG_PATH = "/model-catalog"
+MODEL_CONFIG_KEY_FILE = "model_config.key"
 TEST_FAILURE_REASONS = {
     400: "request_rejected",
     401: "invalid_credential",
@@ -246,29 +248,6 @@ class ModelConfigAPI:
                 )
 
         return handle
-
-    def register(self, app):
-        routes = [
-            ("GET", "/providers", self.providers),
-            ("GET", "/credentials", self.credentials),
-            ("POST", "/credentials", self.credentials),
-            ("PATCH", "/credentials/{id}", self.credential),
-            ("DELETE", "/credentials/{id}", self.credential),
-            ("GET", "/models", self.models),
-            ("POST", "/models", self.models),
-            ("GET", "/models/by-category", self.models_by_category),
-            ("GET", "/models/{id}", self.model),
-            ("PATCH", "/models/{id}", self.model),
-            ("DELETE", "/models/{id}", self.model),
-            ("PUT", "/models/{id}/default", self.model_default),
-            ("POST", "/models/{id}/disable", self.disable_model),
-            ("PUT", "/defaults/{scene}/{kind}", self.default_model),
-            ("POST", "/discover", self.diagnostics),
-            ("POST", "/test", self.diagnostics),
-        ]
-        for method, path, handler in routes:
-            app.router.add_route(method, ADMIN_PREFIX + path, self.handle_errors(handler))
-        app.router.add_get(CATALOG_PATH, self.handle_errors(self.catalog))
 
     async def read(self):
         return await asyncio.to_thread(self.store.read)
@@ -595,29 +574,31 @@ class ModelConfigAPI:
         return no_cache_json({"scene": scene, "models": models})
 
 
-def install_model_config(app, path, parse_legacy):
-    key = os.environ.get("MODEL_CONFIG_ENCRYPTION_KEY")
-    if not key:
-        return
-    origins = allowed_origins(os.environ.get("MODEL_CONFIG_ALLOWED_ORIGINS", ""))
-    store = ModelConfigStore(path, key, origins, parse_legacy)
-    api = ModelConfigAPI(store)
-    app[MODEL_CONFIG_KEY] = api
-    app.middlewares.append(model_config_http_errors)
-    app.cleanup_ctx.append(api.lifecycle)
-    api.register(app)
+def load_or_create_encryption_key(config_path):
+    configured = os.environ.get("MODEL_CONFIG_ENCRYPTION_KEY")
+    if configured:
+        return configured
 
-    if ui_dir := os.environ.get("MODEL_CONFIG_UI_DIR"):
-        root = Path(ui_dir)
-        assets = ("index.html", "app.js", "style.css")
-        if any(not (root / asset).is_file() for asset in assets):
-            raise RuntimeError("MODEL_CONFIG_UI_DIR must contain index.html, app.js and style.css")
+    persistent_root = Path("/data") if Path("/data").is_dir() else Path(config_path).parent / "volumes"
+    persistent_root.mkdir(parents=True, exist_ok=True)
+    key_path = persistent_root / MODEL_CONFIG_KEY_FILE
+    lock_path = persistent_root / f"{MODEL_CONFIG_KEY_FILE}.lock"
+    with lock_path.open("a+", encoding="ascii") as lock:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if key_path.exists():
+            key = key_path.read_text(encoding="ascii").strip()
+            if not key:
+                raise RuntimeError(f"Model config encryption key is empty: {key_path}")
+            return key
 
-        async def ui(request):
-            asset = request.match_info.get("asset", "index.html")
-            if asset not in assets:
-                raise web.HTTPNotFound()
-            return web.FileResponse(root / asset, headers={"Cache-Control": "no-cache"})
+        from cryptography.fernet import Fernet
 
-        app.router.add_get("/model-config/", ui)
-        app.router.add_get("/model-config/{asset}", ui)
+        key = Fernet.generate_key().decode("ascii")
+        with key_path.open("x", encoding="ascii") as output:
+            os.chmod(key_path, 0o600)
+            output.write(key + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        logging.info("Generated model config encryption key at %s", key_path)
+        return key
