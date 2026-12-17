@@ -513,6 +513,12 @@ class ModelConfigAPI:
                             if not extra_params:
                                 del entry["extra_params"]
                 entry[field] = value
+            new_name = entry.get("name", name)
+            if new_name != name:
+                existing = base_model_entries(document.yaml)
+                if new_name in existing:
+                    raise conflict("Model name is already in use", "name", code="duplicate_name")
+                document.yaml[new_name] = document.yaml.pop(name)
             return {"id": identifier, "updated": True}
 
         result, new_revision = await asyncio.to_thread(self.store.transact_document, update)
