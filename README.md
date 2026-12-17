@@ -225,7 +225,7 @@ mineru:
 
 MinerU 请求同样写入既有成功／失败统计与连接监控。配置多个 `style: mineru` 条目会阻止服务启动。
 
-`/file_parse` 的上传上限由环境变量 `MAX_UPLOAD_SIZE` 控制，单位为字节，默认 `1073741824`（1 GiB）。
+`/file_parse` 的上传上限为 500 MiB。
 
 ### `GET /events`
 
@@ -289,7 +289,7 @@ Content-Type: text/event-stream
 ### 启用与本地测试
 
 - 安装 `requirements.txt`，准备 Redis 和一份有效的 YAML。仅测试动态配置时，可用内容为 `{}` 的独立文件。旧路由可填写正整数 `concurrency`，省略时默认使用 8。
-- 模型配置管理接口默认启用。首次启动会自动生成加密密钥：Docker Compose 保存到项目的 `volumes/model_config.key`，本地运行保存到 `model.yaml` 同级的 `volumes/model_config.key`；后续重启自动复用。该文件用于解密已保存的平台 API Key，不要删除或提交。确需外部管理密钥时仍可设置 `MODEL_CONFIG_ENCRYPTION_KEY` 覆盖自动密钥。
+- 模型配置管理接口默认启用。平台 API Key 直接保存在 `model.yaml` 中，管理接口只返回是否已配置，不返回 Key 内容。请限制该文件的读取权限，不要提交到版本库或对外分发。
 - Docker Compose 固定读取并写回项目根目录的 `model.yaml`，不需要设置 `MODEL_CONFIG_MOUNT` 或 `MODEL_CONFIG_PATH`。本地执行 `python -m src.main` 时也直接使用项目根目录 `model.yaml`，访问 `http://localhost:8082`。
 - 本地联调 ModelConfig 页面时，将 `MODEL_CONFIG_UI_DIR` 指向前端目录。打开代理的 `/model-config/`，页面会自动读取配置。管理接口当前供本地联调，可直接调用。
 - Docker Compose 已配置为构建当前源码，执行 `docker compose up -d --build` 即可启动，在端口 `8000` 测试；需要推送指定镜像名时再设置 `MODEL_PROXY_IMAGE`。

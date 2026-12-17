@@ -10,10 +10,17 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from src.daily_token_stats import DAILY_TOKEN_STATS_PREFIX
+from src.libs.stats.daily import DAILY_TOKEN_STATS_PREFIX
 
 
 STAT_TIMEZONE = ZoneInfo("Asia/Shanghai")
+SUCCESS_COUNT_KEY = "llm:stats:success"
+FAIL_COUNT_KEY = "llm:stats:fail"
+TOTAL_TOKENS_KEY = "llm:stats:tokens"
+STATS_MONTH_KEY = "llm:stats:month"
+STATS_DIMENSION_KEYS = "llm:stats:dimension:keys"
+STATS_BATCH_IDS = "llm:stats:batch_ids"
+REALTIME_STATS_CHANNEL = "llm:stats:realtime"
 METRICS = ("success", "fail", "tokens", "input_tokens", "output_tokens", "duration_ms")
 DAILY_RETENTION_DAYS = 3
 DAILY_RETENTION_SECONDS = DAILY_RETENTION_DAYS * 86400
@@ -502,3 +509,43 @@ class StatsRecorder:
                 await self.worker
             except asyncio.CancelledError:
                 pass
+
+
+def record_request_stats(request, success: bool, usage=None):
+    if request.get("stats_recorded"):
+        return
+    dimensions = {}
+    if authorization_id := request.get("stats_authorization_id"):
+        dimensions["authorization"] = authorization_id
+    if project_id := request.get("stats_project_id"):
+        dimensions["project"] = project_id
+    stats_route = request.get("stats_route")
+    if stats_route:
+        dimensions["model"] = stats_route.get("stats_name", stats_route["name"])
+    total, input_tokens, output_tokens = usage_counts(usage)
+    duration_ms = max(0, int((time.monotonic() - request["stats_start_ts"]) * 1000))
+    request.app["stats"].record(
+        success,
+        total,
+        dimensions,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        duration_ms=duration_ms,
+        model_id=stats_route.get("config_id") if stats_route else None,
+    )
+    request["stats_recorded"] = True
+
+
+async def start_stats(app):
+    await prune_daily_stats(app["redis"])
+    app["stats"] = StatsRecorder(
+        app["redis"],
+        [STATS_MONTH_KEY, SUCCESS_COUNT_KEY, FAIL_COUNT_KEY, TOTAL_TOKENS_KEY,
+         STATS_DIMENSION_KEYS, STATS_BATCH_IDS],
+        REALTIME_STATS_CHANNEL,
+    )
+    app["stats"].start()
+
+
+async def stop_stats(app):
+    await app["stats"].close()

@@ -1,0 +1,41 @@
+"""Redis event broadcasting and background publish task lifecycle."""
+
+import asyncio
+import json
+import logging
+
+
+BROADCAST_CHANNEL = "conn:events"
+
+
+def start_broadcast(app):
+    app["broadcast_tasks"] = set()
+
+
+def publish_background(app, payload):
+    task = asyncio.create_task(app["redis"].publish(
+        BROADCAST_CHANNEL, json.dumps(payload, ensure_ascii=False)
+    ))
+    app["broadcast_tasks"].add(task)
+
+    def completed(done):
+        app["broadcast_tasks"].discard(done)
+        try:
+            done.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logging.exception("Connection event publish failed")
+
+    task.add_done_callback(completed)
+
+
+async def stop_broadcast(app):
+    tasks = app["broadcast_tasks"]
+    if not tasks:
+        return
+    _, pending = await asyncio.wait(tasks, timeout=2)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)

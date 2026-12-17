@@ -1,4 +1,4 @@
-"""Environment and project key registry stored in Redis."""
+"""Environment and project statistics dimensions stored in Redis."""
 
 import json
 import re

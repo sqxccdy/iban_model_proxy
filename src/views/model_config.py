@@ -1,7 +1,6 @@
 """Model configuration endpoints and the per-worker routing snapshot."""
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
@@ -14,11 +13,11 @@ from uuid import uuid4
 from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web
 from redis.exceptions import RedisError
 
-from src.model_config_store import (
+from src.store.model_config import (
     ModelConfigStore, check_revision, conflict, flag, mapping, missing, model_stats_name,
     normalized_name, public_connection, public_model, required_text, selection,
 )
-from src.model_config_upstream import (
+from src.libs.model_config import (
     PROVIDERS, SCENES, ConfigError, PublicUpstreamResolver,
     normalize_base_url, probe, uses_public_upstream,
 )
@@ -27,7 +26,6 @@ MODEL_CONFIG_KEY = web.AppKey("model_config")
 MAX_JSON_BYTES = 256 * 1024
 ADMIN_PREFIX = "/admin/model-config"
 CATALOG_PATH = "/model-catalog"
-MODEL_CONFIG_KEY_FILE = "model_config.key"
 TEST_FAILURE_REASONS = {
     400: "request_rejected",
     401: "invalid_credential",
@@ -37,6 +35,26 @@ TEST_FAILURE_REASONS = {
     422: "request_rejected",
     429: "rate_limited",
 }
+
+
+class ModelConfigUI:
+    ASSETS = ("index.html", "app.js", "style.css")
+
+    def __init__(self, root):
+        self.root = Path(root)
+        if any(not (self.root / asset).is_file() for asset in self.ASSETS):
+            raise RuntimeError("MODEL_CONFIG_UI_DIR must contain index.html, app.js and style.css")
+
+    @classmethod
+    def from_environment(cls):
+        root = os.environ.get("MODEL_CONFIG_UI_DIR")
+        return cls(root) if root else None
+
+    async def __call__(self, request):
+        asset = request.match_info.get("asset", "index.html")
+        if asset not in self.ASSETS:
+            raise web.HTTPNotFound()
+        return web.FileResponse(self.root / asset, headers={"Cache-Control": "no-cache"})
 
 
 def no_cache_json(data, *, status=200, code=0, msg="success", revision=None, headers=None):
@@ -329,9 +347,9 @@ class ModelConfigAPI:
             connection = previous.copy()
             if "name" in body:
                 connection["name"] = required_text(body["name"], "name")
-            key = self.store.encrypt_key(body.get("api_key"), "api_key")
+            key = self.store.validate_key(body.get("api_key"), "api_key")
             if key is not None:
-                connection["encrypted_key"] = key
+                connection["api_key"] = key
             state["credentials"][identifier] = connection
             return {"credential": {"id": identifier, **public_connection(connection)}}
 
@@ -572,33 +590,3 @@ class ModelConfigAPI:
             and model["scene"] == scene and (kind is None or model["kind"] == kind)
         ]
         return no_cache_json({"scene": scene, "models": models})
-
-
-def load_or_create_encryption_key(config_path):
-    configured = os.environ.get("MODEL_CONFIG_ENCRYPTION_KEY")
-    if configured:
-        return configured
-
-    persistent_root = Path("/data") if Path("/data").is_dir() else Path(config_path).parent / "volumes"
-    persistent_root.mkdir(parents=True, exist_ok=True)
-    key_path = persistent_root / MODEL_CONFIG_KEY_FILE
-    lock_path = persistent_root / f"{MODEL_CONFIG_KEY_FILE}.lock"
-    with lock_path.open("a+", encoding="ascii") as lock:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if key_path.exists():
-            key = key_path.read_text(encoding="ascii").strip()
-            if not key:
-                raise RuntimeError(f"Model config encryption key is empty: {key_path}")
-            return key
-
-        from cryptography.fernet import Fernet
-
-        key = Fernet.generate_key().decode("ascii")
-        with key_path.open("x", encoding="ascii") as output:
-            os.chmod(key_path, 0o600)
-            output.write(key + "\n")
-            output.flush()
-            os.fsync(output.fileno())
-        logging.info("Generated model config encryption key at %s", key_path)
-        return key

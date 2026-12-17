@@ -3,8 +3,9 @@
 | 文件或接口                                | 作用                                                      |
 | ----------------------------------------- | --------------------------------------------------------- |
 | `src/main.py`                             | 路由、中间件、模型转发、连接事件、统计入口、管理接口。    |
-| `src/stats.py`                            | Token 提取、每日和月度指标、后台批量写 Redis、统计快照。  |
-| `src/key_registry.py`                     | 环境和项目密钥配置、密钥匹配、环境归属及 Redis 原子更新。 |
+| `src/libs/stats/service.py`               | Token 提取、每日和月度指标、后台批量写 Redis、统计快照。  |
+| `src/libs/stats/registry.py`              | 环境和项目密钥配置、密钥匹配、环境归属及 Redis 原子更新。 |
+| `src/views/stats.py`                      | 统计、环境和项目映射的 HTTP 接口。                       |
 | `src/static/monitor.html`                 | 监控页面、密钥管理和每日六项指标展示。                    |
 | `model.yaml`                              | 模型路由、上游密钥和可选 Redis 地址。                     |
 | `GET /stats`                              | 查询本月总数与每日明细；可带 `date=YYYY-MM-DD`。          |

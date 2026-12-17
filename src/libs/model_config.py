@@ -1,4 +1,4 @@
-"""Endpoint and capability rules shared by managed routes and diagnostics."""
+"""Model provider, endpoint, and capability rules."""
 
 import asyncio
 import json

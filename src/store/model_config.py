@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from uuid import uuid4
 
-from src.model_config_upstream import (
+from src.libs.model_config import (
     GENERATIVE_REQUEST_PATHS, PROVIDERS, SCENES, ConfigError, normalize_base_url, thinking_params,
     uses_public_upstream,
 )
@@ -210,7 +210,7 @@ def populate_route_names(state, legacy_names):
 
 def public_connection(connection):
     return {key: connection[key] for key in ("provider_id", "name", "base_url")} | {
-        "has_key": bool(connection.get("encrypted_key"))
+        "has_key": bool(connection.get("api_key"))
     }
 
 
@@ -248,12 +248,9 @@ class ConfigDocument:
 
 
 class ModelConfigStore:
-    def __init__(self, path, master_key, extra_origins, parse_legacy):
-        from cryptography.fernet import Fernet
-
+    def __init__(self, path, extra_origins, parse_legacy):
         self.path = path
         self.lock_path = path.with_name(path.name + ".lock")
-        self.cipher = Fernet(master_key.encode("ascii"))
         self.extra_origins = extra_origins
         self.parse_legacy = parse_legacy
 
@@ -457,31 +454,25 @@ class ModelConfigStore:
             payload.get("base_url"), self.extra_origins, f"{field}.base_url",
         )
         same_origin = previous and previous["base_url"] == url and previous["provider_id"] == provider
-        key = self.encrypt_key(payload.get("api_key"), f"{field}.api_key")
+        key = self.validate_key(payload.get("api_key"), f"{field}.api_key")
         if key is None and same_origin:
-            key = previous.get("encrypted_key")
+            key = previous.get("api_key")
         if source_type == "cloud" and not key:
             raise ConfigError("An API Key is required", field=f"{field}.api_key")
-        return {"provider_id": provider, "name": name, "base_url": url, "encrypted_key": key}
+        return {"provider_id": provider, "name": name, "base_url": url, "api_key": key}
 
-    def encrypt_key(self, value, field):
+    @staticmethod
+    def validate_key(value, field):
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         key = required_text(value, field, limit=8192)
         if any(ord(char) < 33 or ord(char) > 126 for char in key):
             raise ConfigError("API Key must be a single visible ASCII token", field=field)
-        return self.cipher.encrypt(key.encode()).decode("ascii")
+        return key
 
-    def reveal_key(self, connection):
-        from cryptography.fernet import InvalidToken
-
-        encrypted = connection.get("encrypted_key")
-        if encrypted:
-            try:
-                return self.cipher.decrypt(encrypted.encode("ascii")).decode("ascii")
-            except (InvalidToken, ValueError, AttributeError):
-                raise ConfigError("Stored API Key could not be decrypted", status=503, code="key_unavailable") from None
-        return None
+    @staticmethod
+    def reveal_key(connection):
+        return connection.get("api_key")
 
     def add_credential(self, state, payload, field="credential"):
         connection = self.connection(payload, field, source_type="cloud")
