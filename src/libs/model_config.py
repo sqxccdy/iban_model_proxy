@@ -335,6 +335,11 @@ def check_model_test_payment(status, payload, *, openai):
              if isinstance(value, (str, int))}
     message = error if isinstance(error, str) else fields.get("message")
     message_is_billing = isinstance(message, str) and message.strip().casefold().startswith(MODEL_TEST_PAYMENT_PREFIXES)
+    if "model_ratio_not_config" in codes:
+        raise ConfigError(
+            "上游未配置该模型的计费比例，请在上游平台启用未配置模型或补充计费配置。",
+            status=502, code="upstream_error", reason="model_ratio_not_config", upstream_status=status,
+        )
     if (
         status == 402 or codes & MODEL_TEST_PAYMENT_CODES or (openai and "insufficient_quota" in codes)
         or source in ("openrouter_credits", "openrouter_key_limit") or message_is_billing

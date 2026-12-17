@@ -244,7 +244,10 @@ class ModelConfigAPI:
         self.stats_cleanup_needed = asyncio.Event()
         self.stats_cleanup_needed.set()
         async with (
-            ClientSession(cookie_jar=DummyCookieJar(), trust_env=False) as self.session,
+            ClientSession(
+                connector=TCPConnector(ssl=False),
+                cookie_jar=DummyCookieJar(), trust_env=False,
+            ) as self.session,
             ClientSession(
                 connector=TCPConnector(resolver=self.public_resolver),
                 cookie_jar=DummyCookieJar(), trust_env=False,
@@ -453,7 +456,11 @@ class ModelConfigAPI:
                 "primary": {
                     "model_id": route.get("upstream_model"),
                     **({"credential_id": credential_id} if credential_id else {
-                        "connection": {"name": "模型配置", "base_url": raw.get("base_url", "")}
+                        "connection": {
+                            "provider_id": "mineru" if kind == "MinerU" else "customcloud",
+                            "name": "模型配置",
+                            "base_url": raw.get("base_url", ""),
+                        }
                     }),
                 },
                 "settings": {
@@ -728,9 +735,22 @@ class ModelConfigAPI:
         if side not in ("primary", "backup"):
             raise ConfigError("Choose primary or backup", field="side")
         previous = None
+        base_config = False
         if "id" in body:
             identifier = required_text(body["id"], "id")
-            previous = state["models"].get(identifier)
+            if identifier.startswith("base-"):
+                base_config = True
+                model = self.base_model(doc, identifier)
+                if model is not None:
+                    previous = {
+                        "kind": model["kind"],
+                        "thinking": model["thinking"],
+                        "settings": model["settings"],
+                        "primary": model["primary"],
+                        "backup": None,
+                    }
+            else:
+                previous = state["models"].get(identifier)
             if previous is None:
                 raise missing("Model")
 
@@ -755,6 +775,8 @@ class ModelConfigAPI:
         if kind == "MinerU":
             backend = required_text(backend, "backend")
         connection = self.store.resolve_connection(state, source)
+        if base_config and kind != "MinerU":
+            connection = {**connection, "base_url": connection["base_url"].rstrip("/") + "/v1"}
         self.store.check_connection(connection, PROVIDERS[connection["provider_id"]][1])
         session = self.session_for(uses_public_upstream(connection["base_url"], self.store.extra_origins))
         model_id = source.get("model_id")
