@@ -18,7 +18,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${MODEL_PROXY_IMAGE:-iban-model-proxy:local}
+    image: origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/model_proxy:v1.4.0
     ports:
       - 8000:8000
     container_name: model_proxy
