@@ -9,7 +9,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import web
 
-from src.libs.broadcast import BROADCAST_CHANNEL, publish_background
+from src.libs.broadcast import publish_background, publish_connection_open
 from src.libs.stats.registry import authorization_stats_id, get_authorization_context
 from src.libs.stats.service import record_request_stats
 from src.views.model_config import MODEL_CONFIG_KEY
@@ -73,6 +73,7 @@ def create_connection_broadcast_middleware(default_mineru_route):
         try:
             authorization_description, context = await get_authorization_context(
                 redis, request.headers.get("Authorization"))
+            request["authorization_description"] = authorization_description
             if context:
                 request["stats_authorization_id"] = authorization_stats_id(
                     context["environment_authorization"]
@@ -118,15 +119,6 @@ def create_connection_broadcast_middleware(default_mineru_route):
                             raise web.HTTPBadRequest(text="Invalid response_format schema")
             request["proxy_req"] = proxy_req
 
-            await redis.publish(BROADCAST_CHANNEL, json.dumps({
-                "type": "conn_open",
-                "conn_id": conn_id,
-                "remote": request.remote,
-                "path": request.path,
-                "authorization": authorization_description or "未配置",
-                "request_info": proxy_req,
-                "ts": int(time.time() * 1000),
-            }, ensure_ascii=False))
             response = await handler(request)
             status = response.status
             return response
@@ -135,6 +127,11 @@ def create_connection_broadcast_middleware(default_mineru_route):
             attach_request_error(request, exc.text, status)
             return web.json_response({"error": exc.text}, status=status)
         finally:
+            if not request.get("conn_open_published") and request.get("proxy_req") is not None:
+                try:
+                    await publish_connection_open(request, request["proxy_req"])
+                except Exception:
+                    pass
             if not request.get("stats_recorded"):
                 record_request_stats(request, success=200 <= status < 300)
             publish_background(request.app, {

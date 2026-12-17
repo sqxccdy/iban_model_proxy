@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -14,7 +15,7 @@ from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, 
 from redis.exceptions import RedisError
 
 from src.store.model_config import (
-    ModelConfigStore, check_revision, conflict, flag, mapping, missing, model_stats_name,
+    ModelConfigStore, base_model_entries, conflict, flag, mapping, missing, model_stats_name,
     normalized_name, public_connection, public_model, required_text, selection,
 )
 from src.libs.model_config import (
@@ -35,6 +36,72 @@ TEST_FAILURE_REASONS = {
     422: "request_rejected",
     429: "rate_limited",
 }
+routes = web.RouteTableDef()
+
+
+async def dispatch(request, handler):
+    return await request.app[MODEL_CONFIG_KEY].dispatch(request, handler)
+
+
+@routes.get(f"{ADMIN_PREFIX}/providers")
+async def providers_view(request):
+    return await dispatch(request, "providers")
+
+
+@routes.get(f"{ADMIN_PREFIX}/credentials")
+@routes.post(f"{ADMIN_PREFIX}/credentials")
+async def credentials_view(request):
+    return await dispatch(request, "credentials")
+
+
+@routes.patch(f"{ADMIN_PREFIX}/credentials/{{id}}")
+@routes.delete(f"{ADMIN_PREFIX}/credentials/{{id}}")
+async def credential_view(request):
+    return await dispatch(request, "credential")
+
+
+@routes.get(f"{ADMIN_PREFIX}/models")
+@routes.post(f"{ADMIN_PREFIX}/models")
+async def models_view(request):
+    return await dispatch(request, "models")
+
+
+@routes.get(f"{ADMIN_PREFIX}/models/by-category")
+async def models_by_category_view(request):
+    return await dispatch(request, "models_by_category")
+
+
+@routes.get(f"{ADMIN_PREFIX}/models/{{id}}")
+@routes.patch(f"{ADMIN_PREFIX}/models/{{id}}")
+@routes.delete(f"{ADMIN_PREFIX}/models/{{id}}")
+async def model_view(request):
+    return await dispatch(request, "model")
+
+
+@routes.put(f"{ADMIN_PREFIX}/models/{{id}}/default")
+async def model_default_view(request):
+    return await dispatch(request, "model_default")
+
+
+@routes.post(f"{ADMIN_PREFIX}/models/{{id}}/disable")
+async def disable_model_view(request):
+    return await dispatch(request, "disable_model")
+
+
+@routes.put(f"{ADMIN_PREFIX}/defaults/{{scene}}/{{kind}}")
+async def default_model_view(request):
+    return await dispatch(request, "default_model")
+
+
+@routes.post(f"{ADMIN_PREFIX}/discover")
+@routes.post(f"{ADMIN_PREFIX}/test")
+async def diagnostics_view(request):
+    return await dispatch(request, "diagnostics")
+
+
+@routes.get(CATALOG_PATH)
+async def catalog_view(request):
+    return await dispatch(request, "catalog")
 
 
 class ModelConfigUI:
@@ -102,15 +169,6 @@ async def json_body(request):
     except (ValueError, UnicodeError, RecursionError):
         raise ConfigError("Malformed JSON", status=400, code="invalid_json") from None
     return mapping(data, "body")
-
-
-def required_revision(request):
-    value = request.headers.get("If-Match", "")
-    if not value:
-        raise ConfigError("If-Match is required for updates", status=428, code="revision_required")
-    if not re.fullmatch(r'"[0-9a-f]{64}"', value):
-        raise ConfigError("If-Match must contain the configuration ETag", status=400, code="invalid_revision")
-    return value[1:-1]
 
 
 def inline_connections(body):
@@ -248,30 +306,26 @@ class ModelConfigAPI:
             await asyncio.sleep(1)
             self.stats_cleanup_needed.set()
 
-    def handle_errors(self, handler):
-        async def handle(request):
-            try:
-                async with self.operations:
-                    return await handler(request)
-            except ConfigError as error:
-                details = {key: value for key, value in error.body.items() if key not in {"error", "code"}}
-                return no_cache_json(details, status=error.status, code=error.body["code"], msg=str(error))
-            except web.HTTPError:
-                raise
-            except Exception:
-                # A YAML exception can include source lines with secrets.
-                logging.error("Model configuration operation failed")
-                return no_cache_json(
-                    {}, status=503, code="config_unavailable", msg="The configuration file is unavailable",
-                )
-
-        return handle
+    async def dispatch(self, request, handler):
+        try:
+            async with self.operations:
+                return await getattr(self, handler)(request)
+        except ConfigError as error:
+            details = {key: value for key, value in error.body.items() if key not in {"error", "code"}}
+            return no_cache_json(details, status=error.status, code=error.body["code"], msg=str(error))
+        except web.HTTPError:
+            raise
+        except Exception:
+            # A YAML exception can include source lines with secrets.
+            logging.error("Model configuration operation failed")
+            return no_cache_json(
+                {}, status=503, code="config_unavailable", msg="The configuration file is unavailable",
+            )
 
     async def read(self):
         return await asyncio.to_thread(self.store.read)
 
     async def transact(self, request, update, *, connections=()):
-        revision = required_revision(request)
         # Resolve newly supplied addresses before acquiring the YAML file lock.
         for payload, field in connections:
             connection = mapping(payload, field)
@@ -282,7 +336,7 @@ class ModelConfigAPI:
             base_url = normalize_base_url(connection.get("base_url"), self.store.extra_origins, field)
             if uses_public_upstream(base_url, self.store.extra_origins):
                 await self.public_resolver.validate(base_url, field)
-        return await asyncio.to_thread(self.store.transact, revision, update)
+        return await asyncio.to_thread(self.store.transact, update)
 
     async def write(self, request, update, status=200, *, connections=()):
         result, new_revision = await self.transact(request, update, connections=connections)
@@ -317,7 +371,8 @@ class ModelConfigAPI:
     async def credential(self, request):
         identifier = request.match_info["id"]
         if request.method == "DELETE":
-            def delete(state):
+            def delete(document):
+                state = document.state
                 if identifier not in state["credentials"]:
                     raise missing("Credential")
                 references = [
@@ -329,12 +384,19 @@ class ModelConfigAPI:
                         if model[side] and model[side].get("credential_id") == identifier
                     ])
                 ]
+                references.extend({
+                    "id": "base-" + sha256(name.encode()).hexdigest()[:24],
+                    "scene": entry.get("scene", "pipeline"),
+                    "name": entry.get("name", name),
+                } for name, entry in base_model_entries(document.yaml).items()
+                                  if entry.get("credential_id") == identifier)
                 if references:
                     raise conflict("Credential is still in use", code="credential_in_use", references=references)
                 del state["credentials"][identifier]
                 return {"id": identifier, "deleted": True}
 
-            return await self.write(request, delete)
+            result, revision = await asyncio.to_thread(self.store.transact_document, delete)
+            return no_cache_json(result, revision=revision)
 
         body = await json_body(request)
         if set(body) - {"name", "api_key"}:
@@ -369,6 +431,93 @@ class ModelConfigAPI:
                     continue
             yield public_model(identifier, model)
 
+    def base_models(self, document):
+        parsed = self.store.parse_base(document.yaml, allow_empty=True)["models"]
+        result = []
+        for route_name, raw in base_model_entries(document.yaml).items():
+            route = parsed[route_name]
+            style = route["style"]
+            kind = raw.get("kind") or {"chat": "LLM", "embedding": "Embedding", "mineru": "MinerU"}[style]
+            settings = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
+            credential_id = raw.get("credential_id")
+            result.append({
+                "id": "base-" + sha256(route_name.encode()).hexdigest()[:24],
+                "base_config": True,
+                "scene": raw.get("scene", "pipeline"),
+                "kind": kind,
+                "name": raw.get("name", route_name),
+                "route_name": route_name,
+                "enabled": raw.get("enabled", True),
+                "is_default": raw.get("is_default", False),
+                "thinking": raw.get("thinking", False),
+                "primary": {
+                    "model_id": route.get("upstream_model"),
+                    **({"credential_id": credential_id} if credential_id else {
+                        "connection": {"name": "模型配置", "base_url": raw.get("base_url", "")}
+                    }),
+                },
+                "settings": {
+                    "max_concurrency": settings.get("max_concurrency", route["concurrency"]),
+                    **({"backend": settings.get("backend", route["backend"])} if kind == "MinerU" else {}),
+                },
+            })
+        return result
+
+    def base_name(self, document, identifier):
+        for name in base_model_entries(document.yaml):
+            if identifier == "base-" + sha256(name.encode()).hexdigest()[:24]:
+                return name
+        return None
+
+    def base_model(self, document, identifier):
+        return next((model for model in self.base_models(document) if model["id"] == identifier), None)
+
+    async def patch_base_model(self, request, identifier):
+        body = await json_body(request)
+        allowed = {
+            "name", "thinking", "credential_id", "base_url", "upstream_model", "api_key",
+            "concurrency", "backend", "enabled",
+        }
+        if set(body) - allowed:
+            raise ConfigError("Unknown model fields")
+        def update(document):
+            name = self.base_name(document, identifier)
+            if name is None:
+                raise missing("Model")
+            entry = base_model_entries(document.yaml)[name]
+            for field in allowed:
+                if field not in body:
+                    continue
+                value = body[field]
+                if field in {"name", "base_url", "upstream_model", "backend"}:
+                    value = required_text(value, field, limit=2048)
+                elif field == "credential_id":
+                    value = required_text(value, field)
+                    if value not in document.state["credentials"]:
+                        raise missing("Credential")
+                    entry.pop("api_key", None)
+                    entry.pop("base_url", None)
+                elif field == "api_key":
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    value = required_text(value, field, limit=8192)
+                elif field == "concurrency":
+                    if type(value) is not int or not 1 <= value <= 1000:
+                        raise ConfigError("Maximum concurrency must be an integer from 1 to 1000", field=field)
+                elif field in {"thinking", "enabled"}:
+                    value = flag(value, field)
+                    if field == "thinking":
+                        extra_params = entry.get("extra_params")
+                        if isinstance(extra_params, dict):
+                            extra_params.pop("enable_thinking", None)
+                            if not extra_params:
+                                del entry["extra_params"]
+                entry[field] = value
+            return {"id": identifier, "updated": True}
+
+        result, new_revision = await asyncio.to_thread(self.store.transact_document, update)
+        return no_cache_json(result, revision=new_revision)
+
     async def models_by_category(self, request):
         scene, kind = request.query.get("scene"), request.query.get("kind")
         if scene is not None:
@@ -383,6 +532,15 @@ class ModelConfigAPI:
         }
         for model in self.list_models(doc.state, scene, kind, search):
             groups[model["scene"]][model["kind"]].append(model)
+        if scene in (None, "pipeline"):
+            for model in self.base_models(doc):
+                if kind is not None and model["kind"] != kind:
+                    continue
+                if search and search not in " ".join((
+                    model["name"], model["route_name"], model["primary"].get("model_id", ""),
+                )).casefold():
+                    continue
+                groups["pipeline"][model["kind"]].append(model)
         return no_cache_json({"scenes": [
             {"scene": scene_id, "categories": [
                 {"kind": category, "models": models} for category, models in categories.items()
@@ -398,42 +556,65 @@ class ModelConfigAPI:
                 selection(scene, kind)
             search = request.query.get("q", "").strip().casefold()
             models = list(self.list_models(doc.state, scene, kind, search))
+            if scene is None and kind is None:
+                models = self.base_models(doc) + models
             return no_cache_json({"models": models}, revision=doc.revision)
 
         body = await json_body(request)
 
-        def create(state):
-            model = self.store.model(state, body)
-            name = normalized_name(model["name"])
-            for identifier, existing in state["models"].items():
-                if (
-                    (existing["scene"], existing["kind"]) != (model["scene"], model["kind"])
-                    or normalized_name(existing["name"]) != name
-                ):
-                    continue
-                if existing["backup"] is not None:
-                    raise conflict(
-                        "This model already has a backup. Edit the existing model to replace it.",
-                        "name", code="backup_exists",
-                    )
-                if model["backup"] is not None:
-                    raise conflict(
-                        "Submit only one source when adding a backup to an existing model.",
-                        "backup", code="backup_source_conflict",
-                    )
-                updated = existing | {"backup": model["primary"]}
-                update_model(state, identifier, updated, None)
-                return {"model": public_model(identifier, updated), "backup_added": True}
+        def create(document):
+            model = self.store.model(document.state, body)
+            route_name = model["route_name"]
+            connection = self.store.resolve_connection(document.state, model["primary"])
+            kind = model["kind"]
+            entry = {
+                "upstream_model": model["primary"].get("model_id", route_name),
+                "style": {"MinerU": "mineru", "Embedding": "embedding"}.get(kind, "openai"),
+                "concurrency": model["settings"]["max_concurrency"],
+                "name": model["name"],
+            }
+            if kind == "MinerU":
+                entry.pop("upstream_model")
+                entry["base_url"] = connection["base_url"]
+                entry["backend"] = model["settings"]["backend"]
+            else:
+                entry["credential_id"] = model["primary"]["credential_id"]
+                if kind in ("LLM", "VLM"):
+                    entry["thinking"] = model["thinking"]
+            if model["scene"] != "pipeline":
+                entry["scene"] = model["scene"]
+            if not model["enabled"]:
+                entry["enabled"] = False
+            document.yaml[route_name] = entry
+            return route_name
 
-            identifier = uuid4().hex
-            update_model(state, identifier, model, None)
-            return {"model": public_model(identifier, model)}
-
-        result, revision = await self.transact(request, create, connections=inline_connections(body))
-        return no_cache_json(result, status=200 if result.get("backup_added") else 201, revision=revision)
+        route_name, revision = await asyncio.to_thread(self.store.transact_document, create)
+        document = await self.read()
+        model = next(model for model in self.base_models(document) if model["route_name"] == route_name)
+        return no_cache_json({"model": model}, status=201, revision=revision)
 
     async def model(self, request):
         identifier = request.match_info["id"]
+        if identifier.startswith("base-"):
+            if request.method == "GET":
+                doc = await self.read()
+                model = self.base_model(doc, identifier)
+                if model is None:
+                    raise missing("Model")
+                return no_cache_json({"model": model}, revision=doc.revision)
+            if request.method == "PATCH":
+                return await self.patch_base_model(request, identifier)
+            if request.method == "DELETE":
+                def delete(document):
+                    name = self.base_name(document, identifier)
+                    if name is None:
+                        raise missing("Model")
+                    del document.yaml[name]
+                    return {"id": identifier, "deleted": True}
+
+                result, revision = await asyncio.to_thread(self.store.transact_document, delete)
+                return no_cache_json(result, revision=revision)
+            raise ConfigError("Unsupported model operation", status=405, code="method_not_allowed")
         if request.method == "GET":
             doc = await self.read()
             model = doc.state["models"].get(identifier)
@@ -448,7 +629,6 @@ class ModelConfigAPI:
         return await self.patch_model(request, body, replacement)
 
     async def delete_model(self, request, identifier):
-        revision = required_revision(request)
         replacement = request.query.get("replacement_id")
 
         def delete(state):
@@ -459,7 +639,6 @@ class ModelConfigAPI:
             return model_stats_name(identifier, previous)
 
         doc = await self.read()
-        check_revision(doc.revision, revision)
         name = delete(doc.state)
         stats = request.app["stats"]
         try:
@@ -470,7 +649,7 @@ class ModelConfigAPI:
             raise ConfigError(
                 "Statistics storage is unavailable", status=503, code="stats_unavailable",
             ) from None
-        _, new_revision = await asyncio.to_thread(self.store.transact, revision, delete)
+        _, new_revision = await asyncio.to_thread(self.store.transact, delete)
 
         result = {"id": identifier, "deleted": True}
         try:
@@ -498,6 +677,25 @@ class ModelConfigAPI:
 
     async def model_default(self, request):
         identifier = request.match_info["id"]
+        if identifier.startswith("base-"):
+            def choose(document):
+                target = self.base_model(document, identifier)
+                if target is None:
+                    raise missing("Model")
+                if target["scene"] != "pipeline" or not target["enabled"]:
+                    raise ConfigError("Only an enabled DataFlow model can be the default")
+                for model in self.base_models(document):
+                    if (model["scene"], model["kind"]) != (target["scene"], target["kind"]):
+                        continue
+                    entry = base_model_entries(document.yaml)[model["route_name"]]
+                    if model["id"] == identifier:
+                        entry["is_default"] = True
+                    else:
+                        entry.pop("is_default", None)
+                return {"id": identifier, "is_default": True}
+
+            result, revision = await asyncio.to_thread(self.store.transact_document, choose)
+            return no_cache_json(result, revision=revision)
         return await self.write(request, lambda state: choose_default(state, identifier))
 
     async def disable_model(self, request):
@@ -589,4 +787,9 @@ class ModelConfigAPI:
             for identifier, model in doc.state["models"].items() if model["enabled"]
             and model["scene"] == scene and (kind is None or model["kind"] == kind)
         ]
+        if scene == "pipeline":
+            models = [
+                {key: model[key] for key in ("id", "name", "kind", "is_default", "route_name")}
+                for model in self.base_models(doc) if kind is None or model["kind"] == kind
+            ] + models
         return no_cache_json({"scene": scene, "models": models})

@@ -3,9 +3,23 @@
 import asyncio
 import json
 import logging
+import time
 
 
 BROADCAST_CHANNEL = "conn:events"
+
+
+async def publish_connection_open(request, request_info):
+    await request.app["redis"].publish(BROADCAST_CHANNEL, json.dumps({
+        "type": "conn_open",
+        "conn_id": request["conn_id"],
+        "remote": request.remote,
+        "path": request.path,
+        "authorization": request.get("authorization_description") or "未配置",
+        "request_info": request_info,
+        "ts": int(time.time() * 1000),
+    }, ensure_ascii=False))
+    request["conn_open_published"] = True
 
 
 def start_broadcast(app):

@@ -227,6 +227,22 @@ def thinking_params(provider, model_id, thinking, request_path="/v1/chat/complet
     return {}
 
 
+def semantic_thinking_params(model_id, thinking, request_path="/v1/chat/completions"):
+    """Translate a base route's thinking switch for its upstream model family."""
+    model = model_id.rsplit("/", 1)[-1].casefold().replace("_", "-")
+    if model.startswith(("qwen", "qwen-")):
+        provider = "customcloud"
+    elif GPT_OPTIONAL_REASONING.fullmatch(model):
+        provider = "openai"
+    elif model.startswith("deepseek-"):
+        provider = "deepseek"
+    elif model.startswith(("doubao-seed-2-", "doubao-seed-evolving")):
+        provider = "ark"
+    else:
+        return {}
+    return thinking_params(provider, model_id, thinking, request_path)
+
+
 def apply_thinking_params(payload, params):
     # A provider can accept an additional effort field as an on/off switch.
     # Drop contradictory effort settings when sending an explicit boolean or type.

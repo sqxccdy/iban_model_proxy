@@ -1,7 +1,6 @@
 """Transactional YAML storage and validation for the ModelConfig directory."""
 
 import fcntl
-import hmac
 import os
 import tempfile
 import time
@@ -56,7 +55,7 @@ def flat_managed_entries(document, version):
     }
 
 
-def legacy_model_wrapper(document):
+def base_model_wrapper(document):
     if managed_schema_version(document) in (ROUTE_KEY_SCHEMA_VERSION, *FLAT_SCHEMA_VERSIONS):
         return None
     if "models" in document:
@@ -64,14 +63,14 @@ def legacy_model_wrapper(document):
     return None
 
 
-def legacy_model_entries(document):
+def base_model_entries(document):
     version = managed_schema_version(document)
-    wrapper = legacy_model_wrapper(document)
+    wrapper = base_model_wrapper(document)
     managed_keys = flat_managed_entries(document, version)
     reserved = METADATA_KEYS if version in FLAT_SCHEMA_VERSIONS else set()
     if old_metadata(document) is not None:
         reserved = reserved | {LEGACY_METADATA}
-    legacy = {}
+    base_models = {}
     for key, entry in document.items():
         if key == "redis_url" or key in reserved or key in managed_keys:
             continue
@@ -79,33 +78,33 @@ def legacy_model_entries(document):
             if key == "models" or not isinstance(entry, dict) or "style" not in entry or "base_url" not in entry:
                 continue
         name = key.removesuffix(LEGACY_KEY_SUFFIX) if version == SUFFIXED_SCHEMA_VERSION and isinstance(key, str) else key
-        if name in legacy and legacy[name] != entry:
-            raise conflict("The same legacy model name is defined more than once", model=name)
-        legacy[name] = entry
+        if name in base_models and base_models[name] != entry:
+            raise conflict("The same base model name is defined more than once", model=name)
+        base_models[name] = entry
     if wrapper is not None:
         for name, entry in wrapper.items():
             if name == "redis_url":
                 continue
-            if name in legacy and legacy[name] != entry:
+            if name in base_models and base_models[name] != entry:
                 raise conflict("The same model name is defined at the top level and under models", model=name)
-            legacy.setdefault(name, entry)
-    return legacy
+            base_models.setdefault(name, entry)
+    return base_models
 
 
 def empty_section():
     return {"schema_version": SCHEMA_VERSION, "generation": 0, "credentials": {}, "models": {}}
 
 
-def records_by_id(entries, field, *, route_keys=False):
+def records_by_id(entries, field, *, route_keys=False, key_ids=False):
     records = {}
     for key, entry in entries.items():
         entry = mapping(entry, field)
-        identifier = entry.get("id")
+        identifier = key if key_ids and "id" not in entry else entry.get("id")
         required_text(identifier, f"{field}.id")
         if identifier in records:
             raise ConfigError("A stored ID is used more than once", field=field)
         record = entry.copy()
-        del record["id"]
+        record.pop("id", None)
         if route_keys:
             if key in RESERVED_ROUTE_KEYS or record.get("route_name", key) != key:
                 raise conflict("Invalid YAML key for this model route", "route_name", model=key)
@@ -151,16 +150,8 @@ def missing(resource):
     return ConfigError(f"{resource} was not found", status=404, code="not_found")
 
 
-def check_revision(actual, expected):
-    if not hmac.compare_digest(actual, expected):
-        raise ConfigError(
-            "Configuration changed. Reload before saving.",
-            status=412, code="revision_conflict",
-        )
-
-
 def model_stats_name(identifier, model):
-    original = model.get("legacy_route")
+    original = model.get("base_route")
     return original["name"] if original else MANAGED_ROUTE_PREFIX + identifier
 
 
@@ -219,7 +210,7 @@ def public_model(identifier, model):
         "scene", "kind", "name", "route_name", "thinking", "enabled", "is_default",
     )}
     result["settings"] = {
-        key: model["settings"][key] for key in ("max_concurrency", "backend", "stream_include_usage")
+        key: model["settings"][key] for key in ("max_concurrency", "backend")
         if key in model["settings"]
     }
     for side in ("primary", "backup"):
@@ -248,11 +239,11 @@ class ConfigDocument:
 
 
 class ModelConfigStore:
-    def __init__(self, path, extra_origins, parse_legacy):
+    def __init__(self, path, extra_origins, parse_base):
         self.path = path
         self.lock_path = path.with_name(path.name + ".lock")
         self.extra_origins = extra_origins
-        self.parse_legacy = parse_legacy
+        self.parse_base = parse_base
 
     @staticmethod
     def yaml_codec():
@@ -276,8 +267,8 @@ class ModelConfigStore:
             raise ConfigError("Configuration file is too large")
         document = mapping(self.yaml_codec().load(content.decode("utf-8")), "model.yaml")
         state = self.read_state(document)
-        state["legacy_route_names"] = set(legacy_model_entries(document))
-        populate_route_names(state, state["legacy_route_names"])
+        state["base_route_names"] = set(base_model_entries(document))
+        populate_route_names(state, state["base_route_names"])
         return ConfigDocument(document, state, sha256(content).hexdigest(), stamp)
 
     @staticmethod
@@ -293,7 +284,9 @@ class ModelConfigStore:
             if old_metadata(document) is not None:
                 raise ConfigError("Configuration metadata is defined in two formats")
             generation = document.get(GENERATION_KEY)
-            credentials = records_by_id(mapping(document.get(CREDENTIALS_KEY), CREDENTIALS_KEY), CREDENTIALS_KEY)
+            credentials = records_by_id(
+                mapping(document.get(CREDENTIALS_KEY), CREDENTIALS_KEY), CREDENTIALS_KEY, key_ids=True,
+            )
             models = records_by_id(
                 flat_managed_entries(document, version), "models", route_keys=version == SCHEMA_VERSION,
             )
@@ -322,10 +315,10 @@ class ModelConfigStore:
             return previous
         return self.compile(self.read())
 
-    def transact(self, revision, update):
-        return self.transact_document(revision, lambda document: update(document.state))
+    def transact(self, update):
+        return self.transact_document(lambda document: update(document.state))
 
-    def transact_document(self, revision, update):
+    def transact_document(self, update):
         # The lock belongs to a separate, stable file. Open it in the worker performing the write.
         fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         try:
@@ -340,7 +333,6 @@ class ModelConfigStore:
                     time.sleep(0.025)
 
             document = self.read()
-            check_revision(document.revision, revision)
             result = update(document)
             document.state["generation"] = max(document.state["generation"] + 1, time.time_ns())
             self.flatten(document)
@@ -356,10 +348,10 @@ class ModelConfigStore:
         raw, state = document.yaml, document.state
         version = managed_schema_version(raw)
         metadata = old_metadata(raw)
-        wrapper = legacy_model_wrapper(raw)
-        legacy = legacy_model_entries(raw)
+        wrapper = base_model_wrapper(raw)
+        base_models = base_model_entries(raw)
         if wrapper is not None:
-            known_keys = {"models", "redis_url", *legacy}
+            known_keys = {"models", "redis_url", *base_models}
             if metadata is not None:
                 known_keys.add(LEGACY_METADATA)
             if raw.keys() - known_keys:
@@ -372,7 +364,7 @@ class ModelConfigStore:
         if "redis_url" in raw:
             put_yaml_entry(result, "redis_url", raw["redis_url"], raw.ca.items.get("redis_url"))
 
-        for name, entry in legacy.items():
+        for name, entry in base_models.items():
             if not isinstance(name, str):
                 raise ConfigError("Legacy model names must be strings")
             if name in raw and raw[name] is entry:
@@ -391,7 +383,7 @@ class ModelConfigStore:
                 model_comments = metadata["models"].ca.items
         elif version in FLAT_SCHEMA_VERSIONS:
             credential_comments = {
-                entry["id"]: raw[CREDENTIALS_KEY].ca.items.get(key)
+                entry.get("id", key): raw[CREDENTIALS_KEY].ca.items.get(key)
                 for key, entry in raw[CREDENTIALS_KEY].items()
             }
         for key, entry in flat_managed_entries(raw, version).items():
@@ -408,11 +400,7 @@ class ModelConfigStore:
 
         credentials = CommentedMap()
         for identifier, entry in state["credentials"].items():
-            record = entry.copy()
-            record["id"] = identifier
-            provider_name = PROVIDERS[entry["provider_id"]][0]
-            key = provider_name + "--" + identifier
-            put_yaml_entry(credentials, key, record, credential_comments.get(identifier))
+            put_yaml_entry(credentials, identifier, entry.copy(), credential_comments.get(identifier))
         result[SCHEMA_KEY] = SCHEMA_VERSION
         result[GENERATION_KEY] = state["generation"]
         result[CREDENTIALS_KEY] = credentials
@@ -538,7 +526,7 @@ class ModelConfigStore:
         name = required_text(payload.get("name", previous.get("name")), "name")
         route_name = previous.get("route_name")
         if route_name is None or (previous["scene"], previous["name"]) != (scene, name):
-            occupied = set(state.get("legacy_route_names", ()))
+            occupied = set(state.get("base_route_names", ()))
             occupied.update(
                 model["route_name"] for model in state["models"].values() if model is not previous
             )
@@ -551,7 +539,8 @@ class ModelConfigStore:
             raise ConfigError("This kind does not support thinking", field="thinking")
 
         settings = previous.get("settings", {}) | mapping(payload.get("settings", {}), "settings")
-        if set(settings) - {"max_concurrency", "backend", "stream_include_usage"}:
+        settings.pop("stream_include_usage", None)
+        if set(settings) - {"max_concurrency", "backend"}:
             raise ConfigError("Unknown model settings", field="settings")
         concurrency = settings.get("max_concurrency", 8)
         if type(concurrency) is not int or not 1 <= concurrency <= 1000:
@@ -559,10 +548,6 @@ class ModelConfigStore:
         normalized_settings = {"max_concurrency": concurrency}
         if kind == "MinerU":
             normalized_settings["backend"] = required_text(settings.get("backend"), "settings.backend")
-        elif kind in ("LLM", "VLM"):
-            normalized_settings["stream_include_usage"] = flag(
-                settings.get("stream_include_usage", True), "settings.stream_include_usage",
-            )
 
         result = {
             "scene": scene, "kind": kind, "name": name, "route_name": route_name,
@@ -572,9 +557,9 @@ class ModelConfigStore:
             ) == (scene, kind) and enabled,
             "settings": normalized_settings,
         }
-        if "legacy_route" in previous:
+        if "base_route" in previous:
             # Keep the original metrics key when the model is renamed.
-            result["legacy_route"] = previous["legacy_route"]
+            result["base_route"] = previous["base_route"]
         for side in ("primary", "backup"):
             if side in payload:
                 value = payload[side]
@@ -589,15 +574,15 @@ class ModelConfigStore:
 
     def compile(self, document):
         try:
-            legacy = self.parse_legacy(document.yaml, allow_empty=True)["models"]
+            base_models = self.parse_base(document.yaml, allow_empty=True)["models"]
         except RuntimeError as exc:
             raise ConfigError(str(exc)) from None
-        mineru = [route for route in legacy.values() if route["style"] == "mineru"]
+        mineru = [route for route in base_models.values() if route["style"] == "mineru"]
         if len(mineru) > 1:
-            raise ConfigError("Only one legacy MinerU route is allowed")
-        routes = dict(legacy)
+            raise ConfigError("Only one base MinerU route is allowed")
+        routes = {name: route for name, route in base_models.items() if route["enabled"]}
         active_pools = {}
-        for route in legacy.values():
+        for route in routes.values():
             style = route["style"]
             base = route["base_url"] if style == "mineru" else route["base_url"] + "/v1"
             model_id = "" if style == "mineru" else route["upstream_model"]
@@ -615,7 +600,7 @@ class ModelConfigStore:
         # Register migrated pool IDs before compiling any routes that may share them.
         use_managed_mineru_default = False
         for model in state["models"].values():
-            if "legacy_route" not in model:
+            if "base_route" not in model:
                 continue
             if model["kind"] == "MinerU":
                 use_managed_mineru_default = True
@@ -633,7 +618,7 @@ class ModelConfigStore:
         managed_mineru_default = None
         for identifier, model in state["models"].items():
             stats_name = model_stats_name(identifier, model)
-            if stats_name in model_labels or stats_name in legacy:
+            if stats_name in model_labels or stats_name in base_models:
                 raise conflict("Model statistics key is already in use", "route_name")
             model_labels[stats_name] = model["route_name"]
             name = normalized_name(model["name"])
@@ -647,8 +632,6 @@ class ModelConfigStore:
                 raise ConfigError("Invalid stored concurrency")
             if group[1] == "MinerU":
                 required_text(model["settings"].get("backend"), "settings.backend")
-            elif group[1] in ("LLM", "VLM"):
-                flag(model["settings"].get("stream_include_usage", True), "settings.stream_include_usage")
             if (group[0], name) in names:
                 raise conflict("Model name is already in use in this scene", "name", code="duplicate_name")
             names.add((group[0], name))
@@ -707,7 +690,7 @@ class ModelConfigStore:
 
     @staticmethod
     def original_upstream(model, base_url, model_id):
-        original = model.get("legacy_route")
+        original = model.get("base_route")
         if original and (original["base_url"], original["model_id"]) == (base_url, model_id):
             return original
         return None
@@ -736,10 +719,9 @@ class ModelConfigStore:
         return {
             "name": model["route_name"], "stats_name": stats_name, "config_id": identifier,
             "managed": True, "public_upstream": public_upstream,
-            "legacy_transport": original is not None and not public_upstream, "api_key": self.reveal_key(connection),
+            "direct_transport": original is not None and not public_upstream, "api_key": self.reveal_key(connection),
             "base_url": base_url, "upstream_model": model_id, "style": style,
             "extra_params": extra_params, "thinking_params": thinking_by_path,
-            "stream_include_usage": model["settings"].get("stream_include_usage", True),
             "concurrency": concurrency, "pool_id": pool_id,
             "pool_generation": f"{state['generation']:020d}" if managed_pool else None,
             "backend": model["settings"].get("backend"),

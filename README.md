@@ -96,11 +96,10 @@ qwen3-32b:
   api_key: your_api_key
   base_url: https://your-provider.example.com
   style: openai
-  extra_params:
-    enable_thinking: false
+  thinking: false
 ```
 
-代理会移除客户端传入的厂商扩展参数 `enable_thinking`。只有启用了相应思考参数适配的托管路由，或在 `extra_params` 中显式配置了该字段的路由，才会向上游发送它。托管路由的思考开关按上游能力生效。
+顶层 `thinking` 是唯一的思考开关，省略时默认为 `false`。代理会按实际模型和接口转换为 Qwen 的 `enable_thinking`、GPT 的 `reasoning_effort` / `reasoning.effort`、DeepSeek 或方舟的 `thinking.type`。`extra_params.enable_thinking` 会被忽略，不支持切换思考的模型不发送额外参数。
 
 可在同一层指定 Redis 地址：
 
@@ -152,7 +151,6 @@ Content-Type: application/json
 - 非流式请求：直接返回上游 JSON 响应
 - 流式请求：以 `text/event-stream` 形式原样透传上游流
 - 流式聊天请求默认向上游发送 `stream_options.include_usage: true`；若上游不返回 usage，该次 token 记为 0
-- 如果上游不支持 `stream_options`，可在该模型配置中设置 `stream_include_usage: false`
 - 服务端会按请求里的 `model` 选择路由配置
 - 如果配置了 `upstream_model`，会把转发给上游的 `model` 改成该值
 - 成功时累计 token；已配置的客户端 Authorization 还会单独累计用量
@@ -280,9 +278,9 @@ Content-Type: text/event-stream
 
 完整请求与响应示例、前端版本处理及错误码见 [模型配置接口文档](./模型配置接口文档.md)。
 
-模型配置以调用名作为 `model.yaml` 的顶层键，例如 `qwen3.8`。托管条目用 `config_type: managed` 标识，保留稳定的 `id`。展示名与调用名不同时另存 `name`，例如跨业务同名时可以用 `agent/qwen3.8` 作为调用名。管理接口仍返回 `name` 和 `route_name`。旧格式的键仍可读取，写入时会迁移为调用名。
+模型配置以调用名作为 `model.yaml` 的顶层键，例如 `qwen3.8`。现有顶层模型会直接进入 ModelConfig 列表；`name` 默认使用顶层键，`kind` 从 `style` 推导，`scene` 默认使用 `pipeline`，`enabled` 默认启用，其余管理字段也都有默认值。ModelConfig 添加的字段是基础模型配置的可选扩展，不存在另一套需要单独维护的模型。
 
-顶层保留键 `_schema_version` 和 `_generation` 分别记录格式版本和更新顺序。`_credentials` 集中保存共享凭证，每条使用 `厂商名称--凭证ID` 作为键。模型和凭证的 ID 用于主备引用与 API 操作。模型改名时 YAML 键和调用名随之更新，配置 ID 保持稳定。旧版顶层和嵌套格式都可以读取，管理接口首次成功保存时会写成新格式。
+顶层保留键 `_schema_version` 和 `_generation` 分别记录管理字段版本和更新顺序。`_credentials` 可选地集中保存共享凭证，每条使用 `厂商名称--凭证ID` 作为键。模型和凭证的 ID 用于主备引用与 API 操作；没有使用这些扩展能力的模型继续保持原有的简洁配置。
 
 所有修改使用同目录的 `model.yaml.lock`，校验后原子提交。Gunicorn worker 约每秒检查一次文件变更，转发请求使用内存中的已校验路由。模型目录可能比正在转发的 worker 提前一个刷新周期看到更新。
 
@@ -337,7 +335,6 @@ Content-Type: text/event-stream
 
 - 主备来源也可传 `connection` 对象，字段与创建凭证相同。内联云凭证和模型一次保存。本地连接存于模型来源，编辑未变更地址的本地连接时，空 Key 保留原值。删除备用来源可提交 `"backup": null`。
 - MinerU 使用 `mineru` 本地提供商，来源省略 `model_id`，模型的 `settings` 填写 `backend`。发现接口返回 `supported: false` 时，页面可切换手动填写。
-- 当 LLM 或 VLM 上游拒绝流式请求的 `stream_options` 时，可在 `settings` 设置 `stream_include_usage: false`。
 - 测试接口按类别发送最小请求，根据上游结果返回状态，测试主备时可分别传 `side`。测试结果属于本次请求，前端更改来源或 Key 后应重测。管理响应以 `has_key` 表示是否配置密钥。
 - 业务用 `GET /model-catalog?scene=pipeline&kind=LLM` 查询可用模型和默认项，使用返回的 `route_name` 作为 `/v1/*` 的 `model`。动态 MinerU 在 `POST /file_parse` 上通过 `X-Model-Route` 选择，使用 URL 编码的调用名。运行时使用主来源，备用来源可单独测试。动态模型用量按稳定配置标识归集。
 

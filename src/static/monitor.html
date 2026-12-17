@@ -415,6 +415,22 @@
       background: rgba(255, 255, 255, 0.52);
     }
 
+    .model-admin-section { margin-top: 22px; }
+    .model-admin-section:first-child { margin-top: 0; }
+    .model-admin-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
+    .model-admin-form .wide { grid-column: span 2; }
+    .model-admin-form .actions { display: flex; align-items: center; gap: 10px; }
+    .model-admin-list { display: grid; gap: 10px; margin-top: 14px; }
+    .model-admin-item { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.52); }
+    .model-admin-title { font-weight: 700; }
+    .model-admin-meta { margin-top: 4px; color: var(--muted); font-size: 12px; }
+    .model-admin-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+    .model-admin-actions .key-button { padding: 8px 10px; }
+    .model-admin-status { min-height: 20px; color: var(--muted); font-size: 13px; }
+    .check-field { display: flex; align-items: center; gap: 8px; min-height: 38px; font-size: 13px; }
+    @media (max-width: 900px) { .model-admin-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .model-admin-item { grid-template-columns: 1fr; } .model-admin-actions { justify-content: flex-start; } }
+    @media (max-width: 600px) { .tabs { overflow-x: auto; } .tab { flex: 0 0 auto; } .model-admin-form { grid-template-columns: 1fr; } .model-admin-form .wide { grid-column: span 1; } }
+
     .tabs {
       display: flex;
       gap: 8px;
@@ -723,6 +739,7 @@
           <button id="requestsTab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="requestsPanel">请求</button>
           <button id="statsTab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="statsPanel">统计更新</button>
           <button id="keysTab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="keysPanel">密钥管理</button>
+          <button id="modelsTab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="modelsPanel">模型管理</button>
         </div>
         <div id="connectionsPanel" class="tab-panel" role="tabpanel" aria-labelledby="connectionsTab">
           <div class="connection-layout">
@@ -760,6 +777,36 @@
           <div class="panel-copy">项目使用自己的 Authorization 密钥调用；创建时选择所属环境，调用会同时计入项目和环境。</div>
           <div id="projectMappingList" class="key-mapping-list"></div>
         </div>
+        <div id="modelsPanel" class="tab-panel" role="tabpanel" aria-labelledby="modelsTab" hidden>
+          <section class="model-admin-section">
+            <h3>平台凭证</h3>
+            <form id="credentialForm" class="model-admin-form">
+              <select id="credentialProvider" class="key-input" required><option value="">选择平台</option></select>
+              <input id="credentialName" class="key-input" placeholder="凭证名称" required>
+              <input id="credentialBaseUrl" class="key-input wide mono" placeholder="API 根地址" required>
+              <input id="credentialApiKey" class="key-input wide mono" type="password" placeholder="API Key" required autocomplete="new-password">
+              <div class="actions"><button class="key-button" type="submit">添加凭证</button></div>
+            </form>
+            <div id="credentialList" class="model-admin-list"></div>
+          </section>
+          <section class="model-admin-section">
+            <h3>模型配置</h3>
+            <form id="modelConfigForm" class="model-admin-form">
+              <select id="modelScene" class="key-input" required></select>
+              <select id="modelKind" class="key-input" required></select>
+              <input id="modelName" class="key-input" placeholder="展示名称" required>
+              <select id="modelCredential" class="key-input"><option value="">选择平台凭证</option></select>
+              <input id="modelUpstreamId" class="key-input mono" placeholder="上游模型 ID">
+              <input id="modelConcurrency" class="key-input" type="number" min="1" max="1000" value="8" required>
+              <input id="modelMineruUrl" class="key-input wide mono" placeholder="MinerU 服务地址" hidden>
+              <input id="modelBackend" class="key-input" placeholder="MinerU backend" hidden>
+              <label class="check-field"><input id="modelThinking" type="checkbox">启用思考</label>
+              <div class="actions"><button id="modelSubmitButton" class="key-button" type="submit">添加模型</button><button id="modelCancelEdit" class="key-button delete" type="button" hidden>取消编辑</button></div>
+            </form>
+            <div id="modelConfigStatus" class="model-admin-status"></div>
+            <div id="modelConfigList" class="model-admin-list"></div>
+          </section>
+        </div>
       </article>
     </section>
   </div>
@@ -772,6 +819,12 @@
       statsEvents: [],
       authorizationMappings: [],
       projectMappings: [],
+      modelProviders: [],
+      modelScenes: {},
+      modelCredentials: [],
+      modelConfigs: [],
+      modelConfigLoaded: false,
+      editingModelId: null,
       authorizationLabels: {},
       projectLabels: {},
       modelLabels: {},
@@ -807,10 +860,12 @@
       requestsTab: document.getElementById("requestsTab"),
       statsTab: document.getElementById("statsTab"),
       keysTab: document.getElementById("keysTab"),
+      modelsTab: document.getElementById("modelsTab"),
       connectionsPanel: document.getElementById("connectionsPanel"),
       requestsPanel: document.getElementById("requestsPanel"),
       statsPanel: document.getElementById("statsPanel"),
       keysPanel: document.getElementById("keysPanel"),
+      modelsPanel: document.getElementById("modelsPanel"),
       connectionFilterList: document.getElementById("connectionFilterList"),
       connectionList: document.getElementById("connectionList"),
       requestList: document.getElementById("requestList"),
@@ -835,7 +890,27 @@
       projectNameInput: document.getElementById("projectNameInput"),
       projectEnvironmentInput: document.getElementById("projectEnvironmentInput"),
       generateProjectAuthorizationButton: document.getElementById("generateProjectAuthorizationButton"),
-      projectMappingList: document.getElementById("projectMappingList")
+      projectMappingList: document.getElementById("projectMappingList"),
+      credentialForm: document.getElementById("credentialForm"),
+      credentialProvider: document.getElementById("credentialProvider"),
+      credentialName: document.getElementById("credentialName"),
+      credentialBaseUrl: document.getElementById("credentialBaseUrl"),
+      credentialApiKey: document.getElementById("credentialApiKey"),
+      credentialList: document.getElementById("credentialList"),
+      modelConfigForm: document.getElementById("modelConfigForm"),
+      modelScene: document.getElementById("modelScene"),
+      modelKind: document.getElementById("modelKind"),
+      modelName: document.getElementById("modelName"),
+      modelCredential: document.getElementById("modelCredential"),
+      modelUpstreamId: document.getElementById("modelUpstreamId"),
+      modelConcurrency: document.getElementById("modelConcurrency"),
+      modelMineruUrl: document.getElementById("modelMineruUrl"),
+      modelBackend: document.getElementById("modelBackend"),
+      modelThinking: document.getElementById("modelThinking"),
+      modelSubmitButton: document.getElementById("modelSubmitButton"),
+      modelCancelEdit: document.getElementById("modelCancelEdit"),
+      modelConfigStatus: document.getElementById("modelConfigStatus"),
+      modelConfigList: document.getElementById("modelConfigList")
     };
 
     function formatTime(ts) {
@@ -1195,6 +1270,134 @@
       renderProjectMappings();
     }
 
+    const sceneLabels = { pipeline: "DataFlow", agent: "DataAgent", knowledge: "知识库" };
+
+    async function modelConfigRequest(path, options = {}) {
+      const headers = { ...(options.headers || {}) };
+      if (options.body !== undefined) headers["Content-Type"] = "application/json";
+      const response = await fetch(`/admin/model-config${path}`, {
+        ...options,
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body)
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(payload.msg || payload.error || `请求失败 (${response.status})`);
+        error.status = response.status;
+        throw error;
+      }
+      return payload.data || {};
+    }
+
+    function refreshModelKinds() {
+      const editing = state.modelConfigs.find((item) => item.id === state.editingModelId);
+      const baseConfig = Boolean(editing?.base_config);
+      const kinds = baseConfig ? [editing.kind] : (state.modelScenes[nodes.modelScene.value] || []);
+      const selected = nodes.modelKind.value;
+      nodes.modelKind.innerHTML = kinds.map((kind) => `<option value="${escapeHtml(kind)}">${escapeHtml(kind)}</option>`).join("");
+      if (kinds.includes(selected)) nodes.modelKind.value = selected;
+      const mineru = nodes.modelKind.value === "MinerU";
+      nodes.modelCredential.hidden = mineru;
+      nodes.modelUpstreamId.hidden = mineru;
+      nodes.modelMineruUrl.hidden = !mineru;
+      nodes.modelMineruUrl.placeholder = mineru ? "MinerU 服务地址" : "API 根地址";
+      nodes.modelBackend.hidden = !mineru;
+      nodes.modelScene.disabled = baseConfig;
+      nodes.modelKind.disabled = baseConfig;
+      nodes.modelThinking.closest("label").hidden = mineru || nodes.modelKind.value === "Embedding";
+    }
+
+    function renderModelConfig() {
+      const cloudProviders = state.modelProviders.filter((provider) => provider.type === "cloud");
+      const selectedProvider = nodes.credentialProvider.value;
+      nodes.credentialProvider.innerHTML = '<option value="">选择平台</option>' + cloudProviders.map((provider) =>
+        `<option value="${escapeHtml(provider.id)}">${escapeHtml(provider.name)}</option>`).join("");
+      nodes.credentialProvider.value = selectedProvider;
+      const selectedCredential = nodes.modelCredential.value;
+      nodes.modelCredential.innerHTML = '<option value="">选择平台凭证</option>' + state.modelCredentials.map((credential) =>
+        `<option value="${escapeHtml(credential.id)}">${escapeHtml(credential.name)}</option>`).join("");
+      nodes.modelCredential.value = selectedCredential;
+
+      nodes.credentialList.innerHTML = state.modelCredentials.length ? state.modelCredentials.map((credential) => `
+        <div class="model-admin-item">
+          <div><div class="model-admin-title">${escapeHtml(credential.name)}</div><div class="model-admin-meta mono">${escapeHtml(credential.base_url)}</div></div>
+          <div>${escapeHtml(state.modelProviders.find((item) => item.id === credential.provider_id)?.name || credential.provider_id)} · ${credential.has_key ? "已配置 Key" : "无 Key"}</div>
+          <div class="model-admin-actions"><button class="key-button" data-rotate-credential="${escapeHtml(credential.id)}">更换 Key</button><button class="key-button delete" data-delete-credential="${escapeHtml(credential.id)}">删除</button></div>
+        </div>`).join("") : '<div class="empty">尚未配置平台凭证。</div>';
+
+      nodes.modelConfigList.innerHTML = state.modelConfigs.length ? state.modelConfigs.map((model) => {
+        const source = model.primary || {};
+        const credential = state.modelCredentials.find((item) => item.id === source.credential_id);
+        const sourceName = credential?.name || source.connection?.name || "未配置来源";
+        return `<div class="model-admin-item">
+          <div><div class="model-admin-title">${escapeHtml(model.name)} ${model.is_default ? '<span class="badge">· 默认</span>' : ""}</div><div class="model-admin-meta mono">${escapeHtml(model.route_name)}</div></div>
+          <div>${escapeHtml(sceneLabels[model.scene] || model.scene)} · ${escapeHtml(model.kind)} · ${model.enabled ? "已启用" : "已停用"}<div class="model-admin-meta">${escapeHtml(sourceName)}${source.model_id ? ` / ${escapeHtml(source.model_id)}` : ""}</div></div>
+          <div class="model-admin-actions"><button class="key-button" data-edit-model="${escapeHtml(model.id)}">编辑</button>${model.base_config ? "" : `<button class="key-button" data-test-model="${escapeHtml(model.id)}">测试</button>`}${model.scene === "pipeline" && model.enabled && !model.is_default ? `<button class="key-button" data-default-model="${escapeHtml(model.id)}">设为默认</button>` : ""}<button class="key-button" data-toggle-model="${escapeHtml(model.id)}">${model.enabled ? "停用" : "启用"}</button><button class="key-button delete" data-delete-model="${escapeHtml(model.id)}">删除</button></div>
+        </div>`;
+      }).join("") : '<div class="empty">尚未配置模型。</div>';
+    }
+
+    function stopModelEdit() {
+      state.editingModelId = null;
+      nodes.modelConfigForm.reset();
+      nodes.modelConcurrency.value = "8";
+      nodes.modelSubmitButton.textContent = "添加模型";
+      nodes.modelCancelEdit.hidden = true;
+      nodes.modelScene.disabled = false;
+      nodes.modelKind.disabled = false;
+      nodes.modelName.disabled = false;
+      nodes.modelScene.innerHTML = Object.keys(state.modelScenes).map((scene) => `<option value="${escapeHtml(scene)}">${escapeHtml(sceneLabels[scene] || scene)}</option>`).join("");
+      refreshModelKinds();
+    }
+
+    function startModelEdit(model) {
+      state.editingModelId = model.id;
+      if (model.base_config) {
+        nodes.modelScene.innerHTML = `<option value="${escapeHtml(model.scene)}">${escapeHtml(sceneLabels[model.scene] || model.scene)}</option>`;
+      }
+      nodes.modelScene.value = model.scene;
+      refreshModelKinds();
+      nodes.modelKind.value = model.kind;
+      nodes.modelName.value = model.name;
+      nodes.modelCredential.value = model.primary?.credential_id || "";
+      nodes.modelUpstreamId.value = model.primary?.model_id || "";
+      nodes.modelConcurrency.value = model.settings?.max_concurrency || 8;
+      nodes.modelMineruUrl.value = model.primary?.connection?.base_url || "";
+      nodes.modelBackend.value = model.settings?.backend || "";
+      nodes.modelThinking.checked = Boolean(model.thinking);
+      nodes.modelSubmitButton.textContent = "保存修改";
+      nodes.modelCancelEdit.hidden = false;
+      nodes.modelName.disabled = false;
+      refreshModelKinds();
+      nodes.modelConfigForm.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+
+    async function loadModelConfig() {
+      nodes.modelConfigStatus.textContent = "正在读取模型配置...";
+      const providerData = await modelConfigRequest("/providers");
+      state.modelProviders = providerData.providers || [];
+      state.modelScenes = providerData.scenes || {};
+      const credentialData = await modelConfigRequest("/credentials");
+      state.modelCredentials = credentialData.credentials || [];
+      const modelData = await modelConfigRequest("/models");
+      state.modelConfigs = modelData.models || [];
+      state.modelConfigLoaded = true;
+      nodes.modelScene.innerHTML = Object.keys(state.modelScenes).map((scene) => `<option value="${escapeHtml(scene)}">${escapeHtml(sceneLabels[scene] || scene)}</option>`).join("");
+      refreshModelKinds();
+      renderModelConfig();
+      nodes.modelConfigStatus.textContent = `${state.modelConfigs.length} 个模型 · ${state.modelCredentials.length} 个平台凭证`;
+    }
+
+    function replacementFor(model) {
+      return state.modelConfigs.find((item) => item.id !== model.id && item.scene === model.scene && item.kind === model.kind && item.enabled)?.id || null;
+    }
+
+    async function mutateModelConfig(path, method, body) {
+      const options = { method, ...(body === undefined ? {} : { body }) };
+      await modelConfigRequest(path, options);
+      await loadModelConfig();
+    }
+
     async function changeProjectMapping(method, payload) {
       const response = await fetch("/project-mappings", {
         method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
@@ -1375,10 +1578,15 @@
       nodes.requestsTab.setAttribute("aria-selected", String(name === "requests"));
       nodes.statsTab.setAttribute("aria-selected", String(name === "stats"));
       nodes.keysTab.setAttribute("aria-selected", String(name === "keys"));
+      nodes.modelsTab.setAttribute("aria-selected", String(name === "models"));
       nodes.connectionsPanel.hidden = name !== "connections";
       nodes.requestsPanel.hidden = name !== "requests";
       nodes.statsPanel.hidden = name !== "stats";
       nodes.keysPanel.hidden = name !== "keys";
+      nodes.modelsPanel.hidden = name !== "models";
+      if (name === "models" && !state.modelConfigLoaded) {
+        loadModelConfig().catch((error) => { nodes.modelConfigStatus.textContent = error.message; });
+      }
     }
 
     function startEventStream() {
@@ -1416,6 +1624,124 @@
     nodes.requestsTab.addEventListener("click", () => showTab("requests"));
     nodes.statsTab.addEventListener("click", () => showTab("stats"));
     nodes.keysTab.addEventListener("click", () => showTab("keys"));
+    nodes.modelsTab.addEventListener("click", () => showTab("models"));
+    nodes.credentialProvider.addEventListener("change", () => {
+      const provider = state.modelProviders.find((item) => item.id === nodes.credentialProvider.value);
+      if (provider?.base_url) nodes.credentialBaseUrl.value = provider.base_url;
+    });
+    nodes.modelScene.addEventListener("change", refreshModelKinds);
+    nodes.modelKind.addEventListener("change", refreshModelKinds);
+    nodes.credentialForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        await mutateModelConfig("/credentials", "POST", {
+          provider_id: nodes.credentialProvider.value,
+          name: nodes.credentialName.value.trim(),
+          base_url: nodes.credentialBaseUrl.value.trim(),
+          api_key: nodes.credentialApiKey.value.trim()
+        });
+        nodes.credentialForm.reset();
+      } catch (error) { alert(error.message || "凭证保存失败"); }
+    });
+    nodes.modelConfigForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const mineru = nodes.modelKind.value === "MinerU";
+      const editing = state.modelConfigs.find((item) => item.id === state.editingModelId);
+      try {
+        if (editing?.base_config) {
+          const body = {
+            name: nodes.modelName.value.trim(),
+            concurrency: Number(nodes.modelConcurrency.value)
+          };
+          if (mineru) {
+            body.base_url = nodes.modelMineruUrl.value.trim() || editing.primary?.connection?.base_url;
+            body.backend = nodes.modelBackend.value.trim();
+          }
+          else {
+            if (!nodes.modelCredential.value) throw new Error("请选择平台凭证");
+            body.credential_id = nodes.modelCredential.value;
+            body.upstream_model = nodes.modelUpstreamId.value.trim();
+            if (["LLM", "VLM"].includes(editing.kind)) body.thinking = nodes.modelThinking.checked;
+          }
+          await mutateModelConfig(`/models/${encodeURIComponent(editing.id)}`, "PATCH", body);
+          stopModelEdit();
+          return;
+        }
+        if (!mineru && (!nodes.modelCredential.value || !nodes.modelUpstreamId.value.trim())) {
+          throw new Error("请选择平台凭证并填写上游模型 ID");
+        }
+        if (mineru && (!nodes.modelMineruUrl.value.trim() || !nodes.modelBackend.value.trim())) {
+          throw new Error("请填写 MinerU 服务地址和 backend");
+        }
+        const primary = mineru ? {
+          connection: { provider_id: "mineru", name: `${nodes.modelName.value.trim()} 服务`, base_url: nodes.modelMineruUrl.value.trim() }
+        } : {
+          credential_id: nodes.modelCredential.value,
+          model_id: nodes.modelUpstreamId.value.trim(),
+          mode: "manual"
+        };
+        const settings = { max_concurrency: Number(nodes.modelConcurrency.value) };
+        if (mineru) settings.backend = nodes.modelBackend.value.trim();
+        await mutateModelConfig(editing ? `/models/${encodeURIComponent(editing.id)}` : "/models", editing ? "PATCH" : "POST", {
+          scene: nodes.modelScene.value,
+          kind: nodes.modelKind.value,
+          name: nodes.modelName.value.trim(),
+          primary,
+          thinking: !mineru && nodes.modelKind.value !== "Embedding" && nodes.modelThinking.checked,
+          settings
+        });
+        stopModelEdit();
+      } catch (error) { alert(error.message || "模型保存失败"); }
+    });
+    nodes.credentialList.addEventListener("click", async (event) => {
+      const rotate = event.target.closest("button[data-rotate-credential]");
+      const remove = event.target.closest("button[data-delete-credential]");
+      try {
+        if (rotate) {
+          const apiKey = prompt("输入新的 API Key");
+          if (apiKey) await mutateModelConfig(`/credentials/${encodeURIComponent(rotate.dataset.rotateCredential)}`, "PATCH", { api_key: apiKey });
+        } else if (remove && confirm("确定删除这个平台凭证吗？")) {
+          await mutateModelConfig(`/credentials/${encodeURIComponent(remove.dataset.deleteCredential)}`, "DELETE");
+        }
+      } catch (error) { alert(error.message || "凭证操作失败"); }
+    });
+    nodes.modelConfigList.addEventListener("click", async (event) => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      const id = button.dataset.editModel || button.dataset.testModel || button.dataset.defaultModel || button.dataset.toggleModel || button.dataset.deleteModel;
+      const model = state.modelConfigs.find((item) => item.id === id);
+      if (!model) return;
+      try {
+        if (button.dataset.editModel) {
+          startModelEdit(model);
+        } else if (button.dataset.testModel) {
+          nodes.modelConfigStatus.textContent = `正在测试 ${model.name}...`;
+          const result = await modelConfigRequest("/test", { method: "POST", body: { id: model.id } });
+          nodes.modelConfigStatus.textContent = `${model.name} 测试成功 · ${result.latency_ms ?? "-"} ms`;
+        } else if (button.dataset.defaultModel) {
+          await mutateModelConfig(`/models/${encodeURIComponent(model.id)}/default`, "PUT");
+        } else if (button.dataset.toggleModel) {
+          if (model.base_config) {
+            await mutateModelConfig(`/models/${encodeURIComponent(model.id)}`, "PATCH", { enabled: !model.enabled });
+          } else if (model.enabled) {
+            const replacement = model.is_default ? replacementFor(model) : null;
+            if (model.is_default && !replacement) throw new Error("当前默认模型没有可用的接替模型");
+            await mutateModelConfig(`/models/${encodeURIComponent(model.id)}/disable`, "POST", replacement ? { replacement_id: replacement } : undefined);
+          } else {
+            await mutateModelConfig(`/models/${encodeURIComponent(model.id)}`, "PATCH", { enabled: true });
+          }
+        } else if (button.dataset.deleteModel && confirm(`确定删除模型“${model.name}”吗？`)) {
+          const replacement = !model.base_config && model.is_default ? replacementFor(model) : null;
+          if (model.is_default && !replacement) throw new Error("当前默认模型没有可用的接替模型");
+          const query = replacement ? `?replacement_id=${encodeURIComponent(replacement)}` : "";
+          await mutateModelConfig(`/models/${encodeURIComponent(model.id)}${query}`, "DELETE");
+        }
+      } catch (error) {
+        nodes.modelConfigStatus.textContent = error.message || "模型操作失败";
+        alert(error.message || "模型操作失败");
+      }
+    });
+    nodes.modelCancelEdit.addEventListener("click", stopModelEdit);
     nodes.connectionFilterList.addEventListener("click", (event) => {
       const button = event.target.closest("button[data-conn-id]");
       if (!button) {
