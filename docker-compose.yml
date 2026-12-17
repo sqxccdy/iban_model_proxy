@@ -2,38 +2,34 @@ services:
   model-redis:
     image: origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/redis:8
     container_name: model-redis
-    restart: unless-stopped
     hostname: model-redis
-    networks:
-      - model-network
+    restart: unless-stopped
     volumes:
-      - ./volumes:/data
+      - ./volumes/redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 5
+    networks:
+      - model-network
 
   model_proxy:
-    build:
-      context: .
-      dockerfile: Dockerfile
     image: origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/model_proxy:v1.4.0
-    ports:
-      - 8000:8000
     container_name: model_proxy
     hostname: model_proxy
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
     environment:
       REDIS_URL: redis://model-redis:6379
     volumes:
-      - ./volumes:/data
-      - ./:/app/config
+      - ./model.yaml:/app/config/model.yaml
     depends_on:
       model-redis:
         condition: service_healthy
     networks:
       - model-network
-    restart: unless-stopped
 
 networks:
   model-network:

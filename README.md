@@ -282,7 +282,7 @@ Content-Type: text/event-stream
 
 顶层保留键 `_schema_version` 和 `_generation` 分别记录管理字段版本和更新顺序。`_credentials` 可选地集中保存共享凭证，每条使用 `厂商名称--凭证ID` 作为键。模型和凭证的 ID 用于主备引用与 API 操作；没有使用这些扩展能力的模型继续保持原有的简洁配置。
 
-所有修改使用同目录的 `model.yaml.lock`，校验后原子提交。Gunicorn worker 约每秒检查一次文件变更，转发请求使用内存中的已校验路由。模型目录可能比正在转发的 worker 提前一个刷新周期看到更新。
+所有修改使用同目录的 `model.yaml.lock` 串行写入。Gunicorn worker 约每秒检查一次文件变更，转发请求使用内存中的已校验路由。模型目录可能比正在转发的 worker 提前一个刷新周期看到更新。
 
 ### 启用与本地测试
 

@@ -2,7 +2,6 @@
 
 import fcntl
 import os
-import tempfile
 import time
 from dataclasses import dataclass
 from hashlib import sha256
@@ -408,27 +407,10 @@ class ModelConfigStore:
         state["schema_version"] = SCHEMA_VERSION
 
     def commit(self, document):
-        fd, temp_path = tempfile.mkstemp(prefix=".model.yaml-", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
-                self.yaml_codec().dump(document, file)
-                file.flush()
-                writer_info = os.fstat(file.fileno())
-                if writer_info.st_size > MAX_CONFIG_BYTES:
-                    raise ConfigError("Configuration file would exceed the maximum size")
-                os.fsync(file.fileno())
-            with open(temp_path, "rb") as file:
-                revision = sha256(file.read()).hexdigest()
-            os.replace(temp_path, self.path)
-            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-            return revision
-        finally:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
+        with self.path.open("w", encoding="utf-8", newline="\n") as file:
+            self.yaml_codec().dump(document, file)
+            file.flush()
+            os.fsync(file.fileno())
 
     def connection(self, payload, field, *, previous=None, source_type):
         fields = {"provider_id", "name", "base_url", "api_key", "has_key"}
