@@ -15,7 +15,7 @@ services:
       - model-network
 
   model_proxy:
-    image: origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/model_proxy:v1.4.1
+    image: origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/dataflow/model_proxy:v1.4.2
     container_name: model_proxy
     hostname: model_proxy
     restart: unless-stopped

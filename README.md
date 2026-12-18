@@ -238,7 +238,7 @@ Content-Type: text/event-stream
 
 事件内容包括：
 
-- `conn_open`：连接打开事件
+- `conn_open`：连接打开事件；顶层 `model` 保留客户端请求中的原始模型名，`request_info` 展示改写后实际发送给上游的数据
 - `conn_close`：连接关闭事件
 - `stats_update`：实时统计更新
 

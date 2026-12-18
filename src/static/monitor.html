@@ -1162,7 +1162,7 @@
             { label: "Conn ID", value: connection.connId },
             { label: "Remote", value: open.remote || "-" },
             { label: "Authorization", value: open.authorization || "未配置" },
-            { label: "Model", value: open.request_info?.model || "-" }
+            { label: "Model", value: open.model || open.request_info?.model || "-" }
           ],
           raw: formatJson(open.request_info)
         });

@@ -10,12 +10,15 @@ BROADCAST_CHANNEL = "conn:events"
 
 
 async def publish_connection_open(request, request_info):
+    original_request = request.get("proxy_req")
+    original_model = original_request.get("model") if isinstance(original_request, dict) else None
     await request.app["redis"].publish(BROADCAST_CHANNEL, json.dumps({
         "type": "conn_open",
         "conn_id": request["conn_id"],
         "remote": request.remote,
         "path": request.path,
         "authorization": request.get("authorization_description") or "未配置",
+        "model": original_model,
         "request_info": request_info,
         "ts": int(time.time() * 1000),
     }, ensure_ascii=False))

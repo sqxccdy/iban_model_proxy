@@ -176,7 +176,7 @@
 | `stats_update`                  | `month`、`success_count`、`fail_count`、`total_tokens`、`by_authorization`、`by_model`、`by_environment_model`、`by_project_model`、`ts` | 更新本月累计；**不含 `daily`、名称映射**，收到后重新请求 `/stats?date=...` 才能刷新每日六项指标。 |
 | `authorization_mappings_update` | `mappings`、`ts`                                             | 环境配置变化，更新密钥管理列表并重新请求 `/stats`。          |
 | `project_mappings_update`       | `mappings`、`ts`                                             | 项目配置变化，更新密钥管理列表并重新请求 `/stats`。          |
-| `conn_open`                     | `conn_id`、`remote`、`path`、`authorization`、`request_info`、`ts` | 连接开始；`authorization` 是环境或项目的显示名称，未匹配时是“未配置”。 |
+| `conn_open`                     | `conn_id`、`remote`、`path`、`authorization`、`model`、`request_info`、`ts` | 连接开始；`model` 是客户端传入的原始模型名，`request_info` 是改写后发送给上游的数据；`authorization` 是环境或项目的显示名称，未匹配时是“未配置”。 |
 | `conn_close`                    | `conn_id`、`remote`、`path`、`authorization`、`status`、`stage`、`error`、`upstream_path`、`response_preview`、`cost_ms`、`upstream_ms`、`ts` | 连接结束；`conn_id` 与开始事件配对。`cost_ms` 是代理侧整次请求耗时。 |
 
 `conn_close` 的 `stage`、`error`、`upstream_path`、`response_preview`、`upstream_ms` 在部分情况可能为 `null`。`request_info` 和 `response_preview` 可能包含调用内容，新前端若显示连接详情，需要按可访问范围处理。
